@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { getTrainings } from '../services/storageService';
+import { getTrainings, getResponseCount, STATS_VERSION } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
 import { Training } from '../types';
 import { Link, useNavigate } from 'react-router-dom';
@@ -10,6 +10,7 @@ export const GuestDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'management' | 'reports'>('management');
   
   const [trainings, setTrainings] = useState<Training[]>([]);
+  const [legacyCounts, setLegacyCounts] = useState<Record<string, number>>({});
   const [search, setSearch] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
@@ -24,18 +25,37 @@ export const GuestDashboard: React.FC = () => {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const [guestInfo, setGuestInfo] = useState({ name: '', inst: '' });
 
+  const syncLegacyCounts = useCallback(async (list: Training[]) => {
+    const legacy = list.filter((t) => !t.stats || t.stats.version !== STATS_VERSION);
+    if (legacy.length === 0) return;
+    const entries = await Promise.all(
+      legacy.map(async (t) => [t.id, await getResponseCount(t.id)] as const)
+    );
+    setLegacyCounts((prev) => {
+      const next = { ...prev };
+      entries.forEach(([id, count]) => {
+        next[id] = count;
+      });
+      return next;
+    });
+  }, []);
+
   const loadData = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
       const fetchedTrainings = await getTrainings({
         forceRefresh,
-        onFreshData: (fresh) => setTrainings(fresh),
+        onFreshData: (fresh) => {
+          setTrainings(fresh);
+          syncLegacyCounts(fresh);
+        },
       });
       setTrainings(fetchedTrainings);
+      syncLegacyCounts(fetchedTrainings);
     } finally {
       setIsRefreshing(false);
     }
-  }, []);
+  }, [syncLegacyCounts]);
 
   useEffect(() => {
     if (sessionStorage.getItem('isGuest') !== 'true') {
@@ -281,10 +301,17 @@ export const GuestDashboard: React.FC = () => {
                                             </div>
                                         </td>
                                         <td className="px-6 py-4">
-                                            {t.stats ? (
-                                                <span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold">{t.stats.totalResponses} Respon</span>
+                                            {t.stats && t.stats.version === STATS_VERSION ? (
+                                                <span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">{t.stats.totalResponses} Respon</span>
                                             ) : (
-                                                <span className="bg-amber-50 text-amber-700 px-3 py-1 rounded-lg text-xs font-bold border border-amber-200" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">Perlu Sinkron</span>
+                                                <div className="flex flex-col items-start gap-0.5">
+                                                    <span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">
+                                                        {legacyCounts[t.id] !== undefined ? `${legacyCounts[t.id]} Respon` : '... Respon'}
+                                                    </span>
+                                                    <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">
+                                                        Perlu Sinkron
+                                                    </span>
+                                                </div>
                                             )}
                                         </td>
                                         <td className="px-6 py-4 text-right">

@@ -595,6 +595,18 @@ export const getResponses = async (trainingId: string): Promise<Response[]> => {
   }
 };
 
+// Lightweight server-side count ONLY for legacy trainings missing pre-aggregated stats
+export const getResponseCount = async (trainingId: string): Promise<number> => {
+  try {
+    const q = query(collection(db, 'responses'), where('trainingId', '==', trainingId));
+    const snapshot = await getCountFromServer(q);
+    return snapshot.data().count;
+  } catch (error) {
+    console.error('Error getting response count:', error);
+    return 0;
+  }
+};
+
 export interface PaginatedCommentsParams {
   trainingId: string;
   type: 'facilitator' | 'process';

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { getTrainings, deleteTraining, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries, createEmptyTrainingStats } from '../services/storageService';
+import { getTrainings, deleteTraining, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries, createEmptyTrainingStats, getResponseCount, STATS_VERSION } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
 import { Training, GlobalQuestion, QuestionType, Contact, AppSettings, TrainingTheme, GuestEntry } from '../types';
 import { Plus, Trash2, Eye, Share2, LogOut, X, Check, Users, Calendar, Database, Pencil, LayoutDashboard, FileText, Settings, Search, Contact as ContactIcon, Phone, RotateCcw, Download, FileSpreadsheet, File as FileIcon, Printer, ChevronDown, MessageSquare, Upload, AlertCircle, Copy as CopyIcon, Smartphone, List, Save, Layout, CheckCircle, BookOpen, Lock, Unlock, Shield, Key, PenTool, Briefcase, MapPin, Building2, User, Clock, Archive, UserPlus, RefreshCw } from 'lucide-react';
@@ -26,6 +26,7 @@ export const AdminDashboard: React.FC = () => {
 
   // Management State
   const [trainings, setTrainings] = useState<Training[]>([]);
+  const [legacyCounts, setLegacyCounts] = useState<Record<string, number>>({});
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [mgmtSearch, setMgmtSearch] = useState('');
@@ -110,9 +111,29 @@ export const AdminDashboard: React.FC = () => {
     });
   }, []);
 
+  const syncLegacyCounts = useCallback(async (list: Training[]) => {
+    const legacy = list.filter((t) => !t.stats || t.stats.version !== STATS_VERSION);
+    if (legacy.length === 0) return;
+    const entries = await Promise.all(
+      legacy.map(async (t) => [t.id, await getResponseCount(t.id)] as const)
+    );
+    setLegacyCounts((prev) => {
+      const next = { ...prev };
+      entries.forEach(([id, count]) => {
+        next[id] = count;
+      });
+      return next;
+    });
+  }, []);
+
   const refreshData = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
+      const handleTrainingsUpdate = (fresh: Training[]) => {
+        setTrainings(fresh);
+        syncLegacyCounts(fresh);
+      };
+
       const [
         fetchedTrainings,
         fetchedQuestions,
@@ -121,7 +142,7 @@ export const AdminDashboard: React.FC = () => {
         fetchedSettings,
         fetchedGuestEntries,
       ] = await Promise.all([
-        getTrainings({ forceRefresh, onFreshData: setTrainings }),
+        getTrainings({ forceRefresh, onFreshData: handleTrainingsUpdate }),
         getGlobalQuestions({ forceRefresh, onFreshData: setGlobalQuestions }),
         getThemes({ forceRefresh, onFreshData: setThemes }),
         getContacts({ forceRefresh, onFreshData: setContacts }),
@@ -130,6 +151,7 @@ export const AdminDashboard: React.FC = () => {
       ]);
 
       setTrainings(fetchedTrainings);
+      syncLegacyCounts(fetchedTrainings);
       setGlobalQuestions(fetchedQuestions);
       setThemes(fetchedThemes);
       setContacts(fetchedContacts);
@@ -138,7 +160,7 @@ export const AdminDashboard: React.FC = () => {
     } finally {
       setIsRefreshing(false);
     }
-  }, [applySettingsState]);
+  }, [applySettingsState, syncLegacyCounts]);
 
   useEffect(() => {
     // Check role
@@ -777,10 +799,17 @@ export const AdminDashboard: React.FC = () => {
                                         </div>
                                     </td>
                                     <td className="px-6 py-4">
-                                        {t.stats ? (
-                                            <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold">{t.stats.totalResponses} Respon</span>
+                                        {t.stats && t.stats.version === STATS_VERSION ? (
+                                            <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">{t.stats.totalResponses} Respon</span>
                                         ) : (
-                                            <span className="bg-amber-50 text-amber-700 px-3 py-1 rounded-lg text-xs font-bold border border-amber-200" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">Perlu Sinkron</span>
+                                            <div className="flex flex-col items-start gap-0.5">
+                                                <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">
+                                                    {legacyCounts[t.id] !== undefined ? `${legacyCounts[t.id]} Respon` : '... Respon'}
+                                                </span>
+                                                <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">
+                                                    Perlu Sinkron
+                                                </span>
+                                            </div>
                                         )}
                                     </td>
                                     <td className="px-6 py-4 text-right">
