@@ -49,13 +49,15 @@ export const GuestDashboard: React.FC = () => {
         (t) =>
           (!t.stats || t.stats.version !== STATS_VERSION) &&
           !autoSyncedRef.current.has(t.id)
-      );
+      )
+      .slice(0, 10);
 
     if (unsynced.length === 0) return;
 
     unsynced.forEach((t) => autoSyncedRef.current.add(t.id));
 
-    for (let i = 0; i < unsynced.length; i += 2) {
+    let quotaHit = false;
+    for (let i = 0; i < unsynced.length && !quotaHit; i += 2) {
       const batch = unsynced.slice(i, i + 2);
       setSyncingIds((prev) => {
         const next = new Set(prev);
@@ -72,8 +74,13 @@ export const GuestDashboard: React.FC = () => {
                 prev.map((item) => (item.id === updated.id ? updated : item))
               );
             }
-          } catch (err) {
-            console.error(`Auto-sync stats failed for training ${t.id}:`, err);
+          } catch (err: any) {
+            if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+              quotaHit = true;
+              console.warn('Firestore quota reached during background stats sync; pausing.');
+            } else {
+              console.error(`Auto-sync stats failed for training ${t.id}:`, err);
+            }
           } finally {
             setSyncingIds((prev) => {
               const next = new Set(prev);

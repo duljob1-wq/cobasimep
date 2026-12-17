@@ -28,7 +28,8 @@ import {
   limit,
   startAfter,
   writeBatch,
-  runTransaction,
+  increment,
+  arrayUnion,
   getCountFromServer,
   QueryDocumentSnapshot,
   DocumentData,
@@ -299,7 +300,7 @@ export const computeTrainingStatsFromResponses = (
 // --- INITIALIZATION ---
 const ensureDefaults = async (): Promise<void> => {
   try {
-    if (localStorage.getItem(DEFAULTS_INITIALIZED_KEY) === 'true') {
+    if (typeof localStorage === 'undefined' || localStorage.getItem(DEFAULTS_INITIALIZED_KEY) === 'true') {
       return;
     }
 
@@ -741,66 +742,37 @@ export interface SubmitEvaluationResult {
   updatedTraining?: Training;
 }
 
-// ATOMIC TRANSACTION: Saves 1 or multiple (Team Facilitator) responses + updates TrainingStats safely
+// ATOMIC BATCH: Saves 1 or multiple (Team Facilitator) responses + updates TrainingStats via increment/arrayUnion
 export const submitResponsesWithStats = async (
   trainingId: string,
   responsesToSave: Response[],
   options?: { enforceLimit?: boolean }
 ): Promise<SubmitEvaluationResult> => {
   const { enforceLimit = true } = options || {};
-  const trainingRef = doc(db, 'trainings', trainingId);
+  if (responsesToSave.length === 0) {
+    return { success: true };
+  }
 
-  // Pre-check server count if legacy training has no stats yet & limit is enforced
-  const preTrainingSnap = await getDoc(trainingRef);
-  if (!preTrainingSnap.exists()) {
+  const trainingRef = doc(db, 'trainings', trainingId);
+  const tSnap = await getDoc(trainingRef);
+  if (!tSnap.exists()) {
     throw new Error('Pelatihan tidak ditemukan');
   }
-  const preTraining = preTrainingSnap.data() as Training;
-  const limitVal = preTraining.participantLimit || 0;
 
-  if (enforceLimit && limitVal > 0 && (!preTraining.stats || preTraining.stats.version !== STATS_VERSION)) {
-    for (const r of responsesToSave) {
-      const reached = await checkParticipantLimitReached(
-        trainingId,
-        limitVal,
-        r.type,
-        r.targetName,
-        r.targetSubject
-      );
-      if (reached) {
-        return {
-          success: false,
-          limitReachedTarget: { name: r.targetName || 'Penyelenggaraan', subject: r.targetSubject },
-        };
-      }
-    }
-  }
+  const trainingData = tSnap.data() as Training;
+  const limitVal = trainingData.participantLimit || 0;
+  const hasValidStats = Boolean(
+    trainingData.stats && trainingData.stats.version === STATS_VERSION
+  );
 
-  let finalTraining: Training | undefined = undefined;
-
-  const txResult = await runTransaction(db, async (tx) => {
-    // 1. ALL READS FIRST
-    const tSnap = await tx.get(trainingRef);
-    if (!tSnap.exists()) {
-      throw new Error('Pelatihan tidak ditemukan');
-    }
-    const trainingData = tSnap.data() as Training;
-
-    const existingSnaps = await Promise.all(
-      responsesToSave.map((r) => tx.get(doc(db, 'responses', r.id)))
-    );
-
-    const hasValidStats = Boolean(
-      trainingData.stats && trainingData.stats.version === STATS_VERSION
-    );
-
-    // 2. Enforce participant limit atomically using pre-aggregated stats
-    if (enforceLimit && trainingData.participantLimit && trainingData.participantLimit > 0 && hasValidStats && trainingData.stats) {
+  // 1. Enforce participant limit
+  if (enforceLimit && limitVal > 0) {
+    if (hasValidStats && trainingData.stats) {
       for (const r of responsesToSave) {
         if (r.type === 'facilitator') {
           const sKey = toSessionStatsKey(r.targetName || 'Umum', r.targetSubject || 'Umum');
           const currentCount = trainingData.stats.facilitatorSessions[sKey]?.responseCount || 0;
-          if (currentCount >= trainingData.participantLimit) {
+          if (currentCount >= limitVal) {
             return {
               success: false,
               limitReachedTarget: { name: r.targetName || 'Umum', subject: r.targetSubject },
@@ -808,7 +780,7 @@ export const submitResponsesWithStats = async (
           }
         } else {
           const currentCount = trainingData.stats.process.responseCount || 0;
-          if (currentCount >= trainingData.participantLimit) {
+          if (currentCount >= limitVal) {
             return {
               success: false,
               limitReachedTarget: { name: 'Penyelenggaraan' },
@@ -816,44 +788,227 @@ export const submitResponsesWithStats = async (
           }
         }
       }
-    }
-
-    // 3. ALL WRITES
-    let workingStats: TrainingStats | undefined = hasValidStats && trainingData.stats
-      ? sanitizeData(trainingData.stats)
-      : undefined;
-
-    responsesToSave.forEach((resp, idx) => {
-      if (existingSnaps[idx].exists()) {
-        // Idempotent guard: already saved, do not double count!
-        return;
+    } else {
+      for (const r of responsesToSave) {
+        const reached = await checkParticipantLimitReached(
+          trainingId,
+          limitVal,
+          r.type,
+          r.targetName,
+          r.targetSubject
+        );
+        if (reached) {
+          return {
+            success: false,
+            limitReachedTarget: { name: r.targetName || 'Penyelenggaraan', subject: r.targetSubject },
+          };
+        }
       }
-      const cleanResp = sanitizeData(resp);
-      tx.set(doc(db, 'responses', resp.id), cleanResp);
+    }
+  }
 
-      if (workingStats) {
-        workingStats = applyResponseToStats(workingStats, trainingData, cleanResp);
+  // 2. Build atomic writeBatch (all responses + stats increments commit together in 1 round-trip)
+  const batch = writeBatch(db);
+  const cleanResponses = responsesToSave.map((r) => sanitizeData(r));
+
+  cleanResponses.forEach((cleanResp) => {
+    batch.set(doc(db, 'responses', cleanResp.id), cleanResp);
+  });
+
+  let finalTraining: Training = trainingData;
+
+  if (hasValidStats && trainingData.stats) {
+    let localStats: TrainingStats = sanitizeData(trainingData.stats);
+    const answeredIdsSet = new Set<string>();
+
+    interface SessionDelta {
+      name: string;
+      subject: string;
+      responseCount: number;
+      starSum: number;
+      starCount: number;
+      sliderSum: number;
+      sliderCount: number;
+      questionSums: Record<string, number>;
+      questionCounts: Record<string, number>;
+    }
+    const sessionDeltas: Record<string, SessionDelta> = {};
+
+    const procDelta = {
+      responseCount: 0,
+      starSum: 0,
+      starCount: 0,
+      sliderSum: 0,
+      sliderCount: 0,
+      questionSums: {} as Record<string, number>,
+      questionCounts: {} as Record<string, number>,
+      distributions: {} as Record<string, ProcessDistributionCount>,
+    };
+
+    cleanResponses.forEach((resp) => {
+      localStats = applyResponseToStats(localStats, trainingData, resp);
+
+      if (resp.answers) {
+        Object.keys(resp.answers).forEach((qId) => {
+          if (qId) answeredIdsSet.add(qId);
+        });
+      }
+
+      if (resp.type === 'facilitator') {
+        const name = (resp.targetName || 'Umum').trim();
+        const subject = (resp.targetSubject || 'Umum').trim();
+        const sKey = toSessionStatsKey(name, subject);
+
+        if (!sessionDeltas[sKey]) {
+          sessionDeltas[sKey] = {
+            name,
+            subject,
+            responseCount: 0,
+            starSum: 0,
+            starCount: 0,
+            sliderSum: 0,
+            sliderCount: 0,
+            questionSums: {},
+            questionCounts: {},
+          };
+        }
+        const sd = sessionDeltas[sKey];
+        sd.responseCount += 1;
+
+        if (resp.answers) {
+          Object.entries(resp.answers).forEach(([qId, val]) => {
+            if (!qId) return;
+            if (typeof val === 'number') {
+              sd.questionSums[qId] = (sd.questionSums[qId] || 0) + val;
+              sd.questionCounts[qId] = (sd.questionCounts[qId] || 0) + 1;
+              const qType = inferNumericType(qId, val, trainingData.facilitatorQuestions);
+              if (qType === 'star') {
+                sd.starSum += val;
+                sd.starCount += 1;
+              } else {
+                sd.sliderSum += val;
+                sd.sliderCount += 1;
+              }
+            }
+          });
+        }
+      } else {
+        procDelta.responseCount += 1;
+        if (resp.answers) {
+          Object.entries(resp.answers).forEach(([qId, val]) => {
+            if (!qId) return;
+            if (typeof val === 'number') {
+              procDelta.questionSums[qId] = (procDelta.questionSums[qId] || 0) + val;
+              procDelta.questionCounts[qId] = (procDelta.questionCounts[qId] || 0) + 1;
+
+              const qType = inferNumericType(qId, val, trainingData.processQuestions);
+              if (!procDelta.distributions[qId]) {
+                procDelta.distributions[qId] = { k: 0, s: 0, b: 0, sb: 0, total: 0 };
+              }
+              updateDistributionCount(procDelta.distributions[qId], val, qType);
+
+              if (qType === 'star') {
+                procDelta.starSum += val;
+                procDelta.starCount += 1;
+              } else {
+                procDelta.sliderSum += val;
+                procDelta.sliderCount += 1;
+              }
+            }
+          });
+        }
       }
     });
 
-    if (workingStats) {
-      const cleanStats = sanitizeData(workingStats);
-      tx.update(trainingRef, { stats: cleanStats });
-      finalTraining = { ...trainingData, stats: cleanStats };
-    } else {
-      finalTraining = trainingData;
+    const statsUpdate: Record<string, unknown> = {
+      version: STATS_VERSION,
+      updatedAt: Date.now(),
+      totalResponses: increment(cleanResponses.length),
+      grandAverage: localStats.grandAverage,
+    };
+
+    const answeredIds = Array.from(answeredIdsSet);
+    if (answeredIds.length > 0) {
+      statsUpdate.answeredQuestionIds = arrayUnion(...answeredIds);
     }
 
-    return { success: true };
-  });
+    if (Object.keys(sessionDeltas).length > 0) {
+      const facSessionsUpdate: Record<string, unknown> = {};
+      Object.entries(sessionDeltas).forEach(([sKey, sd]) => {
+        const isNewSession = !trainingData.stats?.facilitatorSessions?.[sKey];
+        const sessionPayload: Record<string, unknown> = {
+          name: sd.name,
+          subject: sd.subject,
+          responseCount: increment(sd.responseCount),
+          starSum: increment(sd.starSum),
+          starCount: increment(sd.starCount),
+          sliderSum: increment(sd.sliderSum),
+          sliderCount: increment(sd.sliderCount),
+          overallAverage: localStats.facilitatorSessions[sKey]?.overallAverage || 0,
+        };
 
-  if (!txResult.success) {
-    return txResult;
+        if (Object.keys(sd.questionSums).length > 0) {
+          const qSumsInc: Record<string, unknown> = {};
+          const qCountsInc: Record<string, unknown> = {};
+          Object.entries(sd.questionSums).forEach(([qId, sumVal]) => {
+            qSumsInc[qId] = increment(sumVal);
+            qCountsInc[qId] = increment(sd.questionCounts[qId] || 0);
+          });
+          sessionPayload.questionSums = qSumsInc;
+          sessionPayload.questionCounts = qCountsInc;
+        } else if (isNewSession) {
+          sessionPayload.questionSums = {};
+          sessionPayload.questionCounts = {};
+        }
+
+        facSessionsUpdate[sKey] = sessionPayload;
+      });
+      statsUpdate.facilitatorSessions = facSessionsUpdate;
+    }
+
+    if (procDelta.responseCount > 0) {
+      const procPayload: Record<string, unknown> = {
+        responseCount: increment(procDelta.responseCount),
+        starSum: increment(procDelta.starSum),
+        starCount: increment(procDelta.starCount),
+        sliderSum: increment(procDelta.sliderSum),
+        sliderCount: increment(procDelta.sliderCount),
+      };
+
+      if (Object.keys(procDelta.questionSums).length > 0) {
+        const qSumsInc: Record<string, unknown> = {};
+        const qCountsInc: Record<string, unknown> = {};
+        Object.entries(procDelta.questionSums).forEach(([qId, sumVal]) => {
+          qSumsInc[qId] = increment(sumVal);
+          qCountsInc[qId] = increment(procDelta.questionCounts[qId] || 0);
+        });
+        procPayload.questionSums = qSumsInc;
+        procPayload.questionCounts = qCountsInc;
+      }
+
+      if (Object.keys(procDelta.distributions).length > 0) {
+        const distInc: Record<string, unknown> = {};
+        Object.entries(procDelta.distributions).forEach(([qId, d]) => {
+          distInc[qId] = {
+            k: increment(d.k),
+            s: increment(d.s),
+            b: increment(d.b),
+            sb: increment(d.sb),
+            total: increment(d.total),
+          };
+        });
+        procPayload.distributions = distInc;
+      }
+
+      statsUpdate.process = procPayload;
+    }
+
+    batch.set(trainingRef, { stats: statsUpdate }, { merge: true });
+    finalTraining = { ...trainingData, stats: localStats };
   }
 
-  if (finalTraining) {
-    updateLocalTrainingCache(finalTraining);
-  }
+  await batch.commit();
+  updateLocalTrainingCache(finalTraining);
 
   return {
     success: true,
@@ -869,31 +1024,33 @@ export const checkParticipantLimitReached = async (
   targetName?: string,
   targetSubject?: string
 ): Promise<boolean> => {
+  const coll = collection(db, 'responses');
+  const q =
+    type === 'facilitator'
+      ? query(
+          coll,
+          where('trainingId', '==', trainingId),
+          where('type', '==', 'facilitator'),
+          where('targetName', '==', targetName || ''),
+          where('targetSubject', '==', targetSubject || '')
+        )
+      : query(
+          coll,
+          where('trainingId', '==', trainingId),
+          where('type', '==', 'process')
+        );
+
   try {
-    const coll = collection(db, 'responses');
-    let q;
-
-    if (type === 'facilitator') {
-      q = query(
-        coll,
-        where('trainingId', '==', trainingId),
-        where('type', '==', 'facilitator'),
-        where('targetName', '==', targetName),
-        where('targetSubject', '==', targetSubject)
-      );
-    } else {
-      q = query(
-        coll,
-        where('trainingId', '==', trainingId),
-        where('type', '==', 'process')
-      );
-    }
-
     const snapshot = await getCountFromServer(q);
     return snapshot.data().count >= limitVal;
-  } catch (error) {
-    console.error('Error checking participant limit:', error);
-    return false;
+  } catch {
+    try {
+      const fallbackSnap = await getDocs(query(q, limit(limitVal)));
+      return fallbackSnap.size >= limitVal;
+    } catch (fallbackErr) {
+      console.warn('Participant limit check fallback failed:', fallbackErr);
+      return false;
+    }
   }
 };
 

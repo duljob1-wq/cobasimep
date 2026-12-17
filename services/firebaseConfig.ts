@@ -1,7 +1,7 @@
 
 import { initializeApp } from "firebase/app";
 import { getFirestore } from "firebase/firestore";
-import { getAnalytics } from "firebase/analytics";
+import { getAnalytics, isSupported, Analytics } from "firebase/analytics";
 
 // Konfigurasi Firebase sesuai instruksi
 const firebaseConfig = {
@@ -19,4 +19,11 @@ const app = initializeApp(firebaseConfig);
 
 // Initialize Services
 export const db = getFirestore(app); // Database service
-export const analytics = getAnalytics(app); // Analytics service
+export let analytics: Analytics | null = null;
+isSupported()
+  .then((supported) => {
+    if (supported) {
+      analytics = getAnalytics(app);
+    }
+  })
+  .catch(() => {});
