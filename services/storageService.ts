@@ -601,8 +601,12 @@ export const getResponseCount = async (trainingId: string): Promise<number> => {
     const q = query(collection(db, 'responses'), where('trainingId', '==', trainingId));
     const snapshot = await getCountFromServer(q);
     return snapshot.data().count;
-  } catch (error) {
-    console.error('Error getting response count:', error);
+  } catch (error: any) {
+    if (error?.code === 'resource-exhausted' || error?.message?.includes('Quota exceeded')) {
+      console.warn('Firebase quota exceeded when getting response count. Falling back to 0.');
+    } else {
+      console.error('Error getting response count:', error);
+    }
     return 0;
   }
 };
