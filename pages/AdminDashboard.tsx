@@ -1,12 +1,10 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { getTrainings, deleteTraining, getResponses, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries } from '../services/storageService';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { getTrainings, deleteTraining, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries, createEmptyTrainingStats } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
-import { Training, GlobalQuestion, QuestionType, Contact, AppSettings, TrainingTheme, Question, GuestEntry } from '../types';
-import * as XLSX from 'xlsx';
-import { Plus, Trash2, Eye, Share2, LogOut, X, Check, Users, Calendar, Hash, Database, Pencil, LayoutDashboard, FileText, Settings, Search, Contact as ContactIcon, Phone, RotateCcw, Download, FileSpreadsheet, File as FileIcon, Printer, ChevronDown, MessageSquare, Upload, CloudDownload, AlertCircle, Copy as CopyIcon, Link as LinkIcon, Smartphone, List, Save, Layout, Layers, CheckCircle, BookOpen, Lock, Unlock, Shield, Key, Globe, PenTool, Briefcase, MapPin, Building2, User, Clock, Archive, UserPlus } from 'lucide-react';
+import { Training, GlobalQuestion, QuestionType, Contact, AppSettings, TrainingTheme, GuestEntry } from '../types';
+import { Plus, Trash2, Eye, Share2, LogOut, X, Check, Users, Calendar, Database, Pencil, LayoutDashboard, FileText, Settings, Search, Contact as ContactIcon, Phone, RotateCcw, Download, FileSpreadsheet, File as FileIcon, Printer, ChevronDown, MessageSquare, Upload, AlertCircle, Copy as CopyIcon, Smartphone, List, Save, Layout, CheckCircle, BookOpen, Lock, Unlock, Shield, Key, PenTool, Briefcase, MapPin, Building2, User, Clock, Archive, UserPlus, RefreshCw } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
-import LZString from 'lz-string';
 import { QuestionBuilder } from '../components/QuestionBuilder';
 
 type MenuTab = 'management' | 'variables' | 'reports' | 'contacts' | 'guestbook' | 'security';
@@ -28,7 +26,8 @@ export const AdminDashboard: React.FC = () => {
 
   // Management State
   const [trainings, setTrainings] = useState<Training[]>([]);
-  const [responseCounts, setResponseCounts] = useState<Record<string, number>>({});
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [exportingId, setExportingId] = useState<string | null>(null);
   const [mgmtSearch, setMgmtSearch] = useState('');
   const [mgmtDateStart, setMgmtDateStart] = useState('');
   const [mgmtDateEnd, setMgmtDateEnd] = useState('');
@@ -97,12 +96,56 @@ export const AdminDashboard: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const applySettingsState = useCallback((settings: AppSettings) => {
+    setAppSettings(settings);
+    setSecuritySettings({
+      admin: settings.adminPassword || '12345',
+      super: settings.superAdminPassword || 'supersimep',
+      delete: settings.deletePassword || 'adm123',
+    });
+    setSignatureConfig({
+      title: settings.signatureTitle || 'Kepala Seksi Penyelenggaraan Pelatihan',
+      name: settings.signatureName || 'MUNCUL WIYANA, S.Kep., Ns., M.Kep.',
+      nip: settings.signatureNIP || '19710124 199703 1 004',
+    });
+  }, []);
+
+  const refreshData = useCallback(async (forceRefresh = false) => {
+    setIsRefreshing(true);
+    try {
+      const [
+        fetchedTrainings,
+        fetchedQuestions,
+        fetchedThemes,
+        fetchedContacts,
+        fetchedSettings,
+        fetchedGuestEntries,
+      ] = await Promise.all([
+        getTrainings({ forceRefresh, onFreshData: setTrainings }),
+        getGlobalQuestions({ forceRefresh, onFreshData: setGlobalQuestions }),
+        getThemes({ forceRefresh, onFreshData: setThemes }),
+        getContacts({ forceRefresh, onFreshData: setContacts }),
+        getSettings({ forceRefresh, onFreshData: applySettingsState }),
+        getGuestEntries({ forceRefresh, onFreshData: setGuestEntries }),
+      ]);
+
+      setTrainings(fetchedTrainings);
+      setGlobalQuestions(fetchedQuestions);
+      setThemes(fetchedThemes);
+      setContacts(fetchedContacts);
+      applySettingsState(fetchedSettings);
+      setGuestEntries(fetchedGuestEntries);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [applySettingsState]);
+
   useEffect(() => {
     // Check role
     const isSuper = sessionStorage.getItem('isSuperAdmin') === 'true';
     setIsSuperAdmin(isSuper);
 
-    refreshData();
+    refreshData(false);
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setExportDropdownId(null);
@@ -110,39 +153,7 @@ export const AdminDashboard: React.FC = () => {
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
-
-  const refreshData = async () => {
-    const fetchedTrainings = await getTrainings();
-    setTrainings(fetchedTrainings);
-
-    // Fetch response counts asynchronously
-    const counts: Record<string, number> = {};
-    await Promise.all(fetchedTrainings.map(async (t) => {
-        const res = await getResponses(t.id);
-        counts[t.id] = res.length;
-    }));
-    setResponseCounts(counts);
-
-    setGlobalQuestions(await getGlobalQuestions());
-    setThemes(await getThemes());
-    setContacts(await getContacts());
-    
-    const settings = await getSettings();
-    setAppSettings(settings);
-    setSecuritySettings({
-        admin: settings.adminPassword || '12345',
-        super: settings.superAdminPassword || 'supersimep',
-        delete: settings.deletePassword || 'adm123'
-    });
-    setSignatureConfig({
-        title: settings.signatureTitle || 'Kepala Seksi Penyelenggaraan Pelatihan',
-        name: settings.signatureName || 'MUNCUL WIYANA, S.Kep., Ns., M.Kep.',
-        nip: settings.signatureNIP || '19710124 199703 1 004'
-    });
-
-    setGuestEntries(await getGuestEntries());
-  };
+  }, [refreshData]);
 
   const handleLogout = () => {
     sessionStorage.removeItem('isAdmin');
@@ -166,9 +177,17 @@ export const AdminDashboard: React.FC = () => {
 
   const handleCopyTraining = async (source: Training) => {
     if (!confirm(`Salin pelatihan ini : Ya - Tidak`)) return;
-    const copiedTraining: Training = { ...source, id: uuidv4(), accessCode: Math.random().toString(36).substring(2, 7).toUpperCase(), title: `${source.title} (Salinan)`, createdAt: Date.now(), reportedTargets: {} };
+    const copiedTraining: Training = {
+      ...source,
+      id: uuidv4(),
+      accessCode: Math.random().toString(36).substring(2, 7).toUpperCase(),
+      title: `${source.title} (Salinan)`,
+      createdAt: Date.now(),
+      reportedTargets: {},
+      stats: createEmptyTrainingStats(),
+    };
     await saveTraining(copiedTraining);
-    refreshData();
+    refreshData(true);
   };
 
   const handleSaveVariable = async () => { if(!newQVar.label) return; await saveGlobalQuestion({ id: uuidv4(), label: newQVar.label, type: newQVar.type, category: newQVar.category, isDefault: newQVar.isDefault }); setNewQVar({ ...newQVar, label: '' }); refreshData(); };
@@ -293,7 +312,8 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleDeleteContact = async (c: Contact) => { if (confirm(`Hapus "${c.name}"?`)) { await deleteContact(c.id); refreshData(); } };
-  const handleExportContacts = () => { 
+  const handleExportContacts = async () => { 
+      const XLSX = await import('xlsx');
       const dataToExport = contacts.map(c => ({ 
           'Nama': c.name, 
           'WhatsApp': c.whatsapp,
@@ -307,7 +327,7 @@ export const AdminDashboard: React.FC = () => {
       XLSX.writeFile(wb, "Kontak_Fasilitator_SIMEP.xlsx"); 
   };
   
-  const handleImportContacts = (e: React.ChangeEvent<HTMLInputElement>) => { const file = e.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = async (evt) => { try { const wb = XLSX.read(evt.target?.result, { type: 'binary' }); const ws = wb.Sheets[wb.SheetNames[0]]; const data = XLSX.utils.sheet_to_json(ws); for (const row of (data as any[])) { await saveContact({ id: uuidv4(), name: String(row['Nama']||row['nama']||''), whatsapp: String(row['WhatsApp']||''), jobTitle: String(row['Jabatan']||row['jabatan']||''), unit: String(row['Unit Kerja']||row['unit']||''), address: String(row['Alamat']||row['alamat']||'') }); } alert(`Impor Sukses.`); refreshData(); } catch (err) { alert("Gagal impor."); } }; reader.readAsBinaryString(file); if (contactFileInputRef.current) contactFileInputRef.current.value = ''; };
+  const handleImportContacts = (e: React.ChangeEvent<HTMLInputElement>) => { const file = e.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = async (evt) => { try { const XLSX = await import('xlsx'); const wb = XLSX.read(evt.target?.result, { type: 'binary' }); const ws = wb.Sheets[wb.SheetNames[0]]; const data = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws); for (const row of data) { await saveContact({ id: uuidv4(), name: String(row['Nama']||row['nama']||''), whatsapp: String(row['WhatsApp']||''), jobTitle: String(row['Jabatan']||row['jabatan']||''), unit: String(row['Unit Kerja']||row['unit']||''), address: String(row['Alamat']||row['alamat']||'') }); } alert(`Impor Sukses.`); refreshData(true); } catch (err) { alert("Gagal impor."); } }; reader.readAsBinaryString(file); if (contactFileInputRef.current) contactFileInputRef.current.value = ''; };
   const handleToggleGuestBook = async () => { const updated = { ...appSettings, isGuestBookOpen: !appSettings.isGuestBookOpen }; await saveSettings(updated); setAppSettings(updated); };
   const handleClearGuestBook = async () => { if(confirm("Hapus riwayat?")) { await clearGuestEntries(); refreshData(); } };
   const handleSaveSettings = async () => { await saveSettings(appSettings); setShowSettingsModal(false); refreshData(); };
@@ -327,8 +347,9 @@ export const AdminDashboard: React.FC = () => {
     setShowSignatureModal(false);
   };
 
-  // --- Printing Handlers (Async with Error Handling) ---
+  // --- Printing Handlers (Async with Dynamic Library Loading & Feedback) ---
   const handlePrint = async (type: 'pdf'|'excel'|'word', t: Training, mode: 'all'|'facilitator'|'organizer' = 'all') => {
+      setExportingId(t.id);
       try {
           if (type === 'pdf') await exportToPDF(t, mode);
           if (type === 'excel') await exportToExcel(t);
@@ -337,6 +358,8 @@ export const AdminDashboard: React.FC = () => {
       } catch (error) {
           console.error("Print error:", error);
           alert(`Gagal mencetak dokumen ${type.toUpperCase()}. Pastikan data tersedia.`);
+      } finally {
+          setExportingId(null);
       }
   };
 
@@ -428,7 +451,7 @@ export const AdminDashboard: React.FC = () => {
         {/* ... Management Tab ... */}
         {activeTab === 'management' && (
             <div className="animate-in fade-in duration-300">
-                <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4"><div><h2 className="text-2xl font-bold text-slate-800">Manajemen Pelatihan</h2><p className="text-slate-500 text-sm">Kelola daftar pelatihan aktif anda.</p></div><Link to="/admin/create" className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-xl shadow-lg transition flex items-center gap-2 font-medium"><Plus size={18} /> Buat Baru</Link></div>
+                <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4"><div><h2 className="text-2xl font-bold text-slate-800">Manajemen Pelatihan</h2><p className="text-slate-500 text-sm">Kelola daftar pelatihan aktif anda.</p></div><div className="flex items-center gap-3"><button onClick={() => refreshData(true)} disabled={isRefreshing} className="flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 transition shadow-sm disabled:opacity-60"><RefreshCw size={15} className={isRefreshing ? 'animate-spin text-indigo-600' : ''} /> {isRefreshing ? 'Menyegarkan...' : 'Refresh'}</button><Link to="/admin/create" className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-xl shadow-lg transition flex items-center gap-2 font-medium"><Plus size={18} /> Buat Baru</Link></div></div>
                 <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 mb-8 space-y-4">
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
                         <div className="md:col-span-4 relative"><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Cari Pelatihan</label><div className="relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18}/><input type="text" value={mgmtSearch} onChange={e => setMgmtSearch(e.target.value)} placeholder="Nama pelatihan..." className="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none text-sm" /></div></div>
@@ -695,11 +718,16 @@ export const AdminDashboard: React.FC = () => {
         {/* Reports Tab */}
         {activeTab === 'reports' && (
              <div className="animate-in fade-in duration-300 space-y-6">
-                <div className="flex justify-between items-center mb-4">
+                <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
                     <h2 className="text-2xl font-bold text-slate-800">Laporan Akhir</h2>
-                    <button onClick={() => setShowSignatureModal(true)} className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-700 hover:bg-slate-50 hover:border-indigo-400 transition shadow-sm">
-                        <PenTool size={16} /> Konfigurasi TTD
-                    </button>
+                    <div className="flex items-center gap-2">
+                        <button onClick={() => refreshData(true)} disabled={isRefreshing} className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-700 hover:bg-slate-50 transition shadow-sm disabled:opacity-60">
+                            <RefreshCw size={15} className={isRefreshing ? 'animate-spin text-indigo-600' : ''} /> {isRefreshing ? 'Menyegarkan...' : 'Refresh'}
+                        </button>
+                        <button onClick={() => setShowSignatureModal(true)} className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-700 hover:bg-slate-50 hover:border-indigo-400 transition shadow-sm">
+                            <PenTool size={16} /> Konfigurasi TTD
+                        </button>
+                    </div>
                 </div>
                 {/* ... Reports Filter (Unchanged) ... */}
                 <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 mb-6">
@@ -748,12 +776,18 @@ export const AdminDashboard: React.FC = () => {
                                             )}
                                         </div>
                                     </td>
-                                    <td className="px-6 py-4"><span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold">{responseCounts[t.id] || 0} Respon</span></td>
+                                    <td className="px-6 py-4">
+                                        {t.stats ? (
+                                            <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold">{t.stats.totalResponses} Respon</span>
+                                        ) : (
+                                            <span className="bg-amber-50 text-amber-700 px-3 py-1 rounded-lg text-xs font-bold border border-amber-200" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">Perlu Sinkron</span>
+                                        )}
+                                    </td>
                                     <td className="px-6 py-4 text-right">
                                         <div className="flex items-center justify-end gap-3">
                                             <Link to={`/admin/results/${t.id}`} className="text-indigo-600 font-bold hover:underline">Buka Hasil</Link>
                                             <div className="relative" ref={exportDropdownId === t.id ? dropdownRef : null}>
-                                                <button onClick={() => setExportDropdownId(exportDropdownId === t.id ? null : t.id)} className="flex items-center gap-2 px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold hover:bg-slate-200 transition"><Printer size={16}/> Cetak <ChevronDown size={14} /></button>
+                                                <button onClick={() => setExportDropdownId(exportDropdownId === t.id ? null : t.id)} disabled={exportingId === t.id} className="flex items-center gap-2 px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold hover:bg-slate-200 transition disabled:opacity-60">{exportingId === t.id ? <RefreshCw size={15} className="animate-spin"/> : <Printer size={16}/>} {exportingId === t.id ? 'Menyiapkan...' : 'Cetak'} <ChevronDown size={14} /></button>
                                                 {exportDropdownId === t.id && (
                                                     <div className="absolute right-0 top-full mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-xl z-[60] overflow-hidden text-left animate-in fade-in zoom-in-95">
                                                         <div className="px-4 py-2 bg-slate-50 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">Cetak Laporan PDF</div>

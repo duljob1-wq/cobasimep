@@ -1,12 +1,22 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { useParams, Link, useLocation } from 'react-router-dom';
-import { getTrainingById, saveResponse, saveTraining, getRespondentHistory, saveRespondentHistory, checkParticipantLimitReached, getResponses } from '../services/storageService';
+import {
+  getTrainingById,
+  saveTraining,
+  getRespondentHistory,
+  saveRespondentHistory,
+  getResponses,
+  submitResponsesWithStats,
+  createEmptyTrainingStats,
+  toSessionStatsKey,
+  STATS_VERSION,
+} from '../services/storageService';
 import { checkAndSendAutoReport } from '../services/whatsappService';
 import { Training, Response, Facilitator } from '../types';
 import { StarRating } from '../components/StarRating';
 import { SliderRating } from '../components/SliderRating';
 import { v4 as uuidv4 } from 'uuid';
-import { CheckCircle, AlertOctagon, User, Layout, ChevronRight, Home, ArrowLeft, Lock, Calendar, CheckSquare, ShieldCheck, Clock, AlertCircle, Users } from 'lucide-react';
+import { CheckCircle, AlertOctagon, User, Layout, ChevronRight, Home, ArrowLeft, Lock, Calendar, CheckSquare, ShieldCheck, Clock, AlertCircle, Users, RefreshCw } from 'lucide-react';
 
 type Tab = 'facilitator' | 'process';
 
@@ -24,8 +34,9 @@ export const RespondentView: React.FC = () => {
   const { trainingId } = useParams<{ trainingId: string }>();
   const location = useLocation();
   const [training, setTraining] = useState<Training | undefined>(undefined);
-  const [allResponses, setAllResponses] = useState<Response[]>([]);
+  const [legacyResponses, setLegacyResponses] = useState<Response[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('facilitator');
   const [submitted, setSubmitted] = useState(false);
 
@@ -50,58 +61,83 @@ export const RespondentView: React.FC = () => {
   const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
+    let mounted = true;
     const loadTraining = async () => {
       if (!trainingId) return;
 
-      // 1. Try to find in local storage
-      let data: Training | undefined = await getTrainingById(trainingId);
+      // 1. Fetch training metadata + pre-aggregated stats (SWR with fresh sync)
+      let data: Training | undefined = await getTrainingById(trainingId, {
+        onFreshData: (fresh) => {
+          if (mounted && fresh) setTraining(fresh);
+        },
+      });
 
-      // 2. Data extraction from URL for portability (Direct Access)
+      // 2. Data extraction from URL for portability (only save if not already in DB)
       const params = new URLSearchParams(location.search);
       const dataStr = params.get('data');
-      if (dataStr) {
+      if (dataStr && !data) {
         try {
           const decodedJson = decodeURIComponent(escape(atob(dataStr)));
           const decodedTraining = JSON.parse(decodedJson);
           if (decodedTraining.id === trainingId) {
-            data = decodedTraining as Training;
-            // Crucial: Save to respondent's local storage so they don't need a code next time
+            data = {
+              ...(decodedTraining as Training),
+              stats: (decodedTraining as Training).stats || createEmptyTrainingStats(),
+            };
             await saveTraining(data);
           }
         } catch (e) {
-          console.error("Failed to parse training data from token", e);
+          console.error('Failed to parse training data from token', e);
         }
       }
 
+      if (!mounted) return;
       setTraining(data);
 
-      if (data) {
-          const fetchedResponses = await getResponses(data.id);
-          setAllResponses(fetchedResponses);
+      // Only fallback to reading responses if this is a legacy training WITHOUT stats AND has quota limit
+      if (
+        data &&
+        data.participantLimit &&
+        data.participantLimit > 0 &&
+        (!data.stats || data.stats.version !== STATS_VERSION)
+      ) {
+        const fetchedResponses = await getResponses(data.id);
+        if (mounted) setLegacyResponses(fetchedResponses);
       }
-      
+
       // Load History
       if (trainingId) {
-          setSubmittedFacilitatorIds(getRespondentHistory(trainingId));
+        setSubmittedFacilitatorIds(getRespondentHistory(trainingId));
       }
 
       setLoading(false);
     };
 
     loadTraining();
+    return () => {
+      mounted = false;
+    };
   }, [trainingId, location.search]);
 
-  // Helper count methods
+  // Helper count methods: Read directly from pre-aggregated stats (O(1))
   const getFacilitatorResponseCount = (name: string, subject: string) => {
-    return allResponses.filter(r => 
-      r.type === 'facilitator' && 
-      r.targetName?.trim().toLowerCase() === name.trim().toLowerCase() && 
-      r.targetSubject?.trim().toLowerCase() === subject.trim().toLowerCase()
+    if (training?.stats && training.stats.version === STATS_VERSION) {
+      const key = toSessionStatsKey(name, subject);
+      return training.stats.facilitatorSessions[key]?.responseCount || 0;
+    }
+    return legacyResponses.filter(
+      (r) =>
+        r.type === 'facilitator' &&
+        r.targetName?.trim().toLowerCase() === name.trim().toLowerCase() &&
+        r.targetSubject?.trim().toLowerCase() === subject.trim().toLowerCase()
     ).length;
   };
 
   const getProcessResponseCount = () => {
-    return allResponses.filter(r => r.type === 'process').length;
+    if (training?.stats && training.stats.version === STATS_VERSION) {
+      return training.stats.process.responseCount || 0;
+    }
+    return legacyResponses.filter((r) => r.type === 'process').length;
   };
 
   const isProcessQuotaFull = !isAdminMode && Boolean(
@@ -145,12 +181,21 @@ export const RespondentView: React.FC = () => {
     setSubmitted(false);
     setSelectedGroupKey(''); // Reset selection
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    
-    // Refresh history and responses
+
+    // Refresh history and latest training stats (single doc read)
     if (training?.id) {
-        setSubmittedFacilitatorIds(getRespondentHistory(training.id));
-        const updatedResponses = await getResponses(training.id);
-        setAllResponses(updatedResponses);
+      setSubmittedFacilitatorIds(getRespondentHistory(training.id));
+      const freshTraining = await getTrainingById(training.id, { forceRefresh: true });
+      if (freshTraining) {
+        setTraining(freshTraining);
+        if (
+          freshTraining.participantLimit &&
+          freshTraining.participantLimit > 0 &&
+          (!freshTraining.stats || freshTraining.stats.version !== STATS_VERSION)
+        ) {
+          setLegacyResponses(await getResponses(freshTraining.id));
+        }
+      }
     }
   };
 
@@ -251,7 +296,7 @@ export const RespondentView: React.FC = () => {
           closedGroups: buildGroups(closedIndividuals)
       };
 
-  }, [training, submittedFacilitatorIds, isAdminMode, allResponses]);
+  }, [training, submittedFacilitatorIds, isAdminMode, legacyResponses]);
 
   const allFacilitatorsDone = training && training.facilitators.length > 0 && availableGroups.length === 0 && submittedFacilitatorIds.length > 0;
   const allFacilitatorsQuotaFull = training && training.participantLimit && training.participantLimit > 0 && availableGroups.length === 0 && closedGroups.length > 0;
@@ -328,54 +373,66 @@ export const RespondentView: React.FC = () => {
         targetsToSave = [{ name: "Proses Penyelenggaraan", subject: "Umum", id: "process" }];
     }
 
-    // Loop through targets and save
-    for (const target of targetsToSave) {
-        let shouldSave = true;
-
-        // Limit Check (Only relevant for real DB save, not admin mode)
-        if (!isAdminMode && training.participantLimit && training.participantLimit > 0) {
-            const isLimitReached = await checkParticipantLimitReached(
-                training.id,
-                training.participantLimit,
-                activeTab,
-                activeTab === 'facilitator' ? target.name : undefined,
-                activeTab === 'facilitator' ? target.subject : undefined
-            );
-            if (isLimitReached) {
-                shouldSave = false;
-                setValidationError(`Evaluasi untuk ${activeTab === 'facilitator' ? `fasilitator/materi "${target.name} - ${target.subject}"` : 'penyelenggaraan'} telah ditutup karena telah mencapai batas maksimal responden (${training.participantLimit} peserta).`);
-                return;
-            }
-        }
-
-        if (shouldSave) {
-            const response: Response = {
-              id: uuidv4(),
-              trainingId: training.id,
-              type: activeTab,
-              targetName: target.name,
-              targetSubject: activeTab === 'facilitator' ? target.subject : undefined,
-              answers,
-              timestamp: Date.now()
-            };
-
-            await saveResponse(response);
-            
-            // Automation Logic (Per Individual)
-            if (activeTab === 'facilitator' && facilitatorMode === 'select') {
-                checkAndSendAutoReport(training.id, target.id, target.name, 'facilitator').catch(console.error);
-            } else if (activeTab === 'process') {
-                checkAndSendAutoReport(training.id, '', '', 'process').catch(console.error);
-            }
-        }
-
-        // Update Local History (Always, for UX)
-        if (activeTab === 'facilitator' && facilitatorMode === 'select') {
-            saveRespondentHistory(training.id, target.id);
-        }
+    if (targetsToSave.length === 0) {
+      setValidationError('Target evaluasi tidak valid. Silakan pilih ulang.');
+      return;
     }
-    
-    setSubmitted(true);
+
+    setIsSubmitting(true);
+    try {
+      const now = Date.now();
+      const responsesToSave: Response[] = targetsToSave.map((target) => ({
+        id: uuidv4(),
+        trainingId: training.id,
+        type: activeTab,
+        targetName: target.name,
+        targetSubject: activeTab === 'facilitator' ? target.subject : undefined,
+        answers,
+        timestamp: now,
+      }));
+
+      // Atomic transaction: check quota + save all responses + update TrainingStats
+      const result = await submitResponsesWithStats(training.id, responsesToSave, {
+        enforceLimit: !isAdminMode,
+      });
+
+      if (!result.success) {
+        const targetLabel = result.limitReachedTarget
+          ? activeTab === 'facilitator'
+            ? `fasilitator/materi "${result.limitReachedTarget.name}${
+                result.limitReachedTarget.subject ? ' - ' + result.limitReachedTarget.subject : ''
+              }"`
+            : 'penyelenggaraan'
+          : 'sesi ini';
+        setValidationError(
+          `Evaluasi untuk ${targetLabel} telah ditutup karena telah mencapai batas maksimal responden (${training.participantLimit} peserta).`
+        );
+        return;
+      }
+
+      if (result.updatedTraining) {
+        setTraining(result.updatedTraining);
+      }
+
+      // Automation Logic (Per Individual) & Local History
+      for (const target of targetsToSave) {
+        if (activeTab === 'facilitator' && facilitatorMode === 'select') {
+          checkAndSendAutoReport(training.id, target.id, target.name, 'facilitator').catch(
+            console.error
+          );
+          saveRespondentHistory(training.id, target.id);
+        } else if (activeTab === 'process') {
+          checkAndSendAutoReport(training.id, '', '', 'process').catch(console.error);
+        }
+      }
+
+      setSubmitted(true);
+    } catch (error) {
+      console.error('Submit evaluation error:', error);
+      setValidationError('Terjadi kesalahan saat menyimpan evaluasi. Silakan coba lagi.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading) return <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500">Memuat data...</div>;
@@ -647,10 +704,10 @@ export const RespondentView: React.FC = () => {
 
             <button
                 type="submit"
-                disabled={(activeTab === 'facilitator' && facilitatorMode === 'select' && availableGroups.length === 0) || (activeTab === 'process' && isProcessQuotaFull)}
-                className="w-full bg-indigo-600 text-white font-bold text-base py-3.5 rounded-xl shadow-lg shadow-indigo-300 hover:bg-indigo-700 hover:shadow-xl transition-all transform active:scale-95 disabled:bg-slate-300 disabled:shadow-none disabled:transform-none disabled:cursor-not-allowed"
+                disabled={isSubmitting || (activeTab === 'facilitator' && facilitatorMode === 'select' && availableGroups.length === 0) || (activeTab === 'process' && isProcessQuotaFull)}
+                className="w-full bg-indigo-600 text-white font-bold text-base py-3.5 rounded-xl shadow-lg shadow-indigo-300 hover:bg-indigo-700 hover:shadow-xl transition-all transform active:scale-95 disabled:bg-slate-300 disabled:shadow-none disabled:transform-none disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
-                Kirim Evaluasi
+                {isSubmitting ? <><RefreshCw size={18} className="animate-spin" /> Mengirim Evaluasi...</> : 'Kirim Evaluasi'}
             </button>
             <div className="text-center mt-8 pb-4 text-slate-400">
                 <p className="text-[10px] font-semibold">SIMEP_Murnajati &copy; {new Date().getFullYear()}</p>

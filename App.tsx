@@ -1,18 +1,19 @@
 
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import { HashRouter, Routes, Route, Navigate, Link, useNavigate } from 'react-router-dom';
-import { AdminLogin } from './pages/AdminLogin';
-import { AdminDashboard } from './pages/AdminDashboard';
-import { CreateTraining } from './pages/CreateTraining';
-import { RespondentView } from './pages/RespondentView';
-import { ResultsView } from './pages/ResultsView';
-import { GuestLogin } from './pages/GuestLogin';
-import { GuestDashboard } from './pages/GuestDashboard';
-import { CommentsView } from './pages/CommentsView';
-import { Shield, ArrowRight, Play, QrCode, Hash, Activity, BookOpen } from 'lucide-react';
-import { saveTraining, getTrainingByCode } from './services/storageService';
+import { Shield, Play, Hash, BookOpen } from 'lucide-react';
+import { saveTraining, getTrainingByCode, createEmptyTrainingStats } from './services/storageService';
 import { Training } from './types';
 import LZString from 'lz-string';
+
+const AdminLogin = React.lazy(() => import('./pages/AdminLogin').then((m) => ({ default: m.AdminLogin })));
+const AdminDashboard = React.lazy(() => import('./pages/AdminDashboard').then((m) => ({ default: m.AdminDashboard })));
+const CreateTraining = React.lazy(() => import('./pages/CreateTraining').then((m) => ({ default: m.CreateTraining })));
+const RespondentView = React.lazy(() => import('./pages/RespondentView').then((m) => ({ default: m.RespondentView })));
+const ResultsView = React.lazy(() => import('./pages/ResultsView').then((m) => ({ default: m.ResultsView })));
+const GuestLogin = React.lazy(() => import('./pages/GuestLogin').then((m) => ({ default: m.GuestLogin })));
+const GuestDashboard = React.lazy(() => import('./pages/GuestDashboard').then((m) => ({ default: m.GuestDashboard })));
+const CommentsView = React.lazy(() => import('./pages/CommentsView').then((m) => ({ default: m.CommentsView })));
 
 // Protected Route Wrapper (Admin Only - Write Access)
 const ProtectedRoute = ({ children }: { children?: React.ReactNode }) => {
@@ -105,10 +106,15 @@ const LandingPage = () => {
       }
 
       if (trainingData && trainingData.id) {
+        // Initialize stats for fresh token imports if missing
+        const trainingWithStats: Training = {
+          ...trainingData,
+          stats: trainingData.stats || createEmptyTrainingStats(),
+        };
         // Save to local storage so RespondentView can access it
-        await saveTraining(trainingData);
+        await saveTraining(trainingWithStats);
         // Navigate
-        navigate(`/evaluate/${trainingData.id}${isAdminBypass ? '?mode=admin' : ''}`);
+        navigate(`/evaluate/${trainingWithStats.id}${isAdminBypass ? '?mode=admin' : ''}`);
       } else {
         setError('Token data rusak atau tidak valid.');
       }
@@ -218,43 +224,51 @@ const LandingPage = () => {
   );
 };
 
+const RouteLoader = () => (
+  <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 text-sm font-medium">
+    Memuat halaman...
+  </div>
+);
+
 const App: React.FC = () => {
   return (
     <HashRouter>
-      <Routes>
-        <Route path="/" element={<LandingPage />} />
-        <Route path="/admin" element={<AdminLogin />} />
-        <Route path="/guest" element={<GuestLogin />} />
-        <Route path="/guest/dashboard" element={<GuestDashboard />} />
-        
-        <Route path="/admin/dashboard" element={
-          <ProtectedRoute>
-            <AdminDashboard />
-          </ProtectedRoute>
-        } />
-        <Route path="/admin/create" element={
-          <ProtectedRoute>
-            <CreateTraining />
-          </ProtectedRoute>
-        } />
-        <Route path="/admin/edit/:trainingId" element={
-          <ProtectedRoute>
-            <CreateTraining />
-          </ProtectedRoute>
-        } />
-        
-        {/* MODIFIED: Use ProtectedReportRoute instead of ProtectedRoute */}
-        <Route path="/admin/results/:trainingId" element={
-          <ProtectedReportRoute>
-            <ResultsView />
-          </ProtectedReportRoute>
-        } />
+      <Suspense fallback={<RouteLoader />}>
+        <Routes>
+          <Route path="/" element={<LandingPage />} />
+          <Route path="/admin" element={<AdminLogin />} />
+          <Route path="/guest" element={<GuestLogin />} />
+          <Route path="/guest/dashboard" element={<GuestDashboard />} />
+          
+          <Route path="/admin/dashboard" element={
+            <ProtectedRoute>
+              <AdminDashboard />
+            </ProtectedRoute>
+          } />
+          <Route path="/admin/create" element={
+            <ProtectedRoute>
+              <CreateTraining />
+            </ProtectedRoute>
+          } />
+          <Route path="/admin/edit/:trainingId" element={
+            <ProtectedRoute>
+              <CreateTraining />
+            </ProtectedRoute>
+          } />
+          
+          {/* MODIFIED: Use ProtectedReportRoute instead of ProtectedRoute */}
+          <Route path="/admin/results/:trainingId" element={
+            <ProtectedReportRoute>
+              <ResultsView />
+            </ProtectedReportRoute>
+          } />
 
-        <Route path="/evaluate/:trainingId" element={<RespondentView />} />
-        <Route path="/comments/:trainingId/:facilitatorId" element={<CommentsView />} />
-        
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+          <Route path="/evaluate/:trainingId" element={<RespondentView />} />
+          <Route path="/comments/:trainingId/:facilitatorId" element={<CommentsView />} />
+          
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
     </HashRouter>
   );
 };

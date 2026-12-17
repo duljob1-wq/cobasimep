@@ -1,1002 +1,1692 @@
-import { Training, Response, GlobalQuestion, Contact, AppSettings, TrainingTheme, GuestEntry, Facilitator } from '../types';
+import {
+  Training,
+  Response,
+  GlobalQuestion,
+  Contact,
+  AppSettings,
+  TrainingTheme,
+  GuestEntry,
+  Facilitator,
+  TrainingStats,
+  FacilitatorSessionStats,
+  ProcessStats,
+  QuestionType,
+  ProcessDistributionCount,
+} from '../types';
 import { db } from './firebaseConfig';
-import { 
-  collection, 
-  doc, 
-  getDocs, 
-  getDoc, 
-  setDoc, 
-  deleteDoc, 
-  query, 
-  where, 
-  orderBy, 
-  limit, 
+import {
+  collection,
+  doc,
+  getDocs,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  query,
+  where,
+  orderBy,
+  limit,
+  startAfter,
   writeBatch,
-  Timestamp,
-  getCountFromServer 
+  runTransaction,
+  getCountFromServer,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import { v4 as uuidv4 } from 'uuid';
 
 const RESPONDENT_HISTORY_KEY = 'simep_respondent_history_v1';
+const DEFAULTS_INITIALIZED_KEY = 'simep_defaults_initialized_v1';
 
-// --- CACHE KEYS FOR INSTANT LOCAL-FIRST LOADING ---
+export const STATS_VERSION = 1;
+export const COMMENTS_PAGE_SIZE = 15;
+
+// --- CACHE KEYS FOR INSTANT LOCAL-FIRST LOADING (Metadata & Config Only) ---
 const CACHE_KEYS = {
-    TRAININGS: 'simep_cache_trainings_v1',
-    TRAINING_PREFIX: 'simep_cache_training_v1_',
-    SETTINGS: 'simep_cache_settings_v1',
-    GLOBAL_QUESTIONS: 'simep_cache_gq_v1',
-    THEMES: 'simep_cache_themes_v1',
-    CONTACTS: 'simep_cache_contacts_v1',
-    GUEST_ENTRIES: 'simep_cache_guest_v1'
+  TRAININGS: 'simep_cache_trainings_v2',
+  TRAINING_PREFIX: 'simep_cache_training_v2_',
+  SETTINGS: 'simep_cache_settings_v2',
+  GLOBAL_QUESTIONS: 'simep_cache_gq_v2',
+  THEMES: 'simep_cache_themes_v2',
+  CONTACTS: 'simep_cache_contacts_v2',
+  GUEST_ENTRIES: 'simep_cache_guest_v2',
 };
 
 // --- HELPER: SANITIZE FIRESTORE DATA ---
 const sanitizeData = <T>(data: T): T => {
-    return JSON.parse(JSON.stringify(data));
+  return JSON.parse(JSON.stringify(data));
+};
+
+// --- HELPER: DETERMINISTIC FIRESTORE-SAFE KEY FOR FACILITATOR SESSIONS ---
+// Avoids '.', '/', '[', ']', '*', '~' from academic titles like "Dr. Budi, M.Kes."
+export const toSessionStatsKey = (name: string, subject: string): string => {
+  const raw = `${name.trim().toLowerCase()}|${subject.trim().toLowerCase()}`;
+  const bytes = new TextEncoder().encode(raw);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64url = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `s_${base64url}`;
+};
+
+// --- STATS ENGINE (PRE-AGGREGATION) ---
+
+export const createEmptyProcessStats = (): ProcessStats => ({
+  responseCount: 0,
+  questionSums: {},
+  questionCounts: {},
+  distributions: {},
+  starSum: 0,
+  starCount: 0,
+  sliderSum: 0,
+  sliderCount: 0,
+});
+
+export const createEmptyTrainingStats = (): TrainingStats => ({
+  version: STATS_VERSION,
+  updatedAt: Date.now(),
+  totalResponses: 0,
+  grandAverage: 0,
+  answeredQuestionIds: [],
+  facilitatorSessions: {},
+  process: createEmptyProcessStats(),
+});
+
+const inferNumericType = (
+  qId: string,
+  val: number,
+  questions: { id: string; type: QuestionType }[]
+): 'star' | 'slider' => {
+  const found = questions.find((q) => q.id === qId);
+  if (found && (found.type === 'star' || found.type === 'slider')) {
+    return found.type;
+  }
+  return val > 5 ? 'slider' : 'star';
+};
+
+const updateDistributionCount = (
+  dist: ProcessDistributionCount,
+  val: number,
+  type: 'star' | 'slider'
+): void => {
+  dist.total += 1;
+  if (type === 'star') {
+    if (val <= 1) dist.k += 1;
+    else if (val <= 3) dist.s += 1;
+    else if (val === 4) dist.b += 1;
+    else if (val >= 5) dist.sb += 1;
+  } else {
+    if (val <= 55) dist.k += 1;
+    else if (val <= 75) dist.s += 1;
+    else if (val <= 85) dist.b += 1;
+    else dist.sb += 1;
+  }
+};
+
+const computeSessionOverallAverage = (
+  session: FacilitatorSessionStats,
+  training: Training
+): number => {
+  const nameLower = session.name.trim().toLowerCase();
+  const subjectLower = session.subject.trim().toLowerCase();
+  const facConfig = training.facilitators.find(
+    (f) =>
+      f.name.trim().toLowerCase() === nameLower &&
+      f.subject.trim().toLowerCase() === subjectLower
+  );
+  const hiddenIds = new Set(facConfig?.hiddenQuestionIds || []);
+
+  let sessionTotalScore = 0;
+  let sessionMetricCount = 0;
+
+  training.facilitatorQuestions.forEach((q) => {
+    if (q.type !== 'text' && !hiddenIds.has(q.id)) {
+      const count = session.questionCounts[q.id] || 0;
+      const sum = session.questionSums[q.id] || 0;
+      if (count > 0) {
+        sessionTotalScore += sum / count;
+        sessionMetricCount += 1;
+      }
+    }
+  });
+
+  if (sessionMetricCount === 0) return 0;
+  return Number((sessionTotalScore / sessionMetricCount).toFixed(2));
+};
+
+export const computeGrandAverageFromStats = (
+  stats: TrainingStats,
+  training: Training
+): number => {
+  let totalSessionAvg = 0;
+  let visibleSessionCount = 0;
+
+  Object.values(stats.facilitatorSessions).forEach((session) => {
+    if (session.responseCount <= 0) return;
+
+    const nameLower = session.name.trim().toLowerCase();
+    const subjectLower = session.subject.trim().toLowerCase();
+    const facConfig = training.facilitators.find(
+      (f) =>
+        f.name.trim().toLowerCase() === nameLower &&
+        f.subject.trim().toLowerCase() === subjectLower
+    );
+
+    if (facConfig?.isHidden) return;
+
+    const avg = computeSessionOverallAverage(session, training);
+    session.overallAverage = avg;
+
+    const hiddenIds = new Set(facConfig?.hiddenQuestionIds || []);
+    const hasActiveMetric = training.facilitatorQuestions.some(
+      (q) =>
+        q.type !== 'text' &&
+        !hiddenIds.has(q.id) &&
+        (session.questionCounts[q.id] || 0) > 0
+    );
+
+    if (hasActiveMetric) {
+      totalSessionAvg += avg;
+      visibleSessionCount += 1;
+    }
+  });
+
+  if (visibleSessionCount === 0) return 0;
+  return Number((totalSessionAvg / visibleSessionCount).toFixed(2));
+};
+
+export const applyResponseToStats = (
+  stats: TrainingStats,
+  training: Training,
+  response: Response
+): TrainingStats => {
+  const answeredSet = new Set(stats.answeredQuestionIds || []);
+  if (response.answers) {
+    Object.keys(response.answers).forEach((qId) => answeredSet.add(qId));
+  }
+  stats.answeredQuestionIds = Array.from(answeredSet);
+  stats.totalResponses = (stats.totalResponses || 0) + 1;
+
+  if (response.type === 'facilitator') {
+    const name = (response.targetName || 'Umum').trim();
+    const subject = (response.targetSubject || 'Umum').trim();
+    const key = toSessionStatsKey(name, subject);
+
+    if (!stats.facilitatorSessions[key]) {
+      stats.facilitatorSessions[key] = {
+        name,
+        subject,
+        responseCount: 0,
+        questionSums: {},
+        questionCounts: {},
+        starSum: 0,
+        starCount: 0,
+        sliderSum: 0,
+        sliderCount: 0,
+        overallAverage: 0,
+      };
+    }
+
+    const session = stats.facilitatorSessions[key];
+    session.responseCount += 1;
+
+    if (response.answers) {
+      Object.entries(response.answers).forEach(([qId, val]) => {
+        if (typeof val === 'number') {
+          session.questionSums[qId] = (session.questionSums[qId] || 0) + val;
+          session.questionCounts[qId] = (session.questionCounts[qId] || 0) + 1;
+
+          const qType = inferNumericType(qId, val, training.facilitatorQuestions);
+          if (qType === 'star') {
+            session.starSum += val;
+            session.starCount += 1;
+          } else {
+            session.sliderSum += val;
+            session.sliderCount += 1;
+          }
+        }
+      });
+    }
+
+    session.overallAverage = computeSessionOverallAverage(session, training);
+  } else {
+    const proc = stats.process;
+    proc.responseCount += 1;
+
+    if (response.answers) {
+      Object.entries(response.answers).forEach(([qId, val]) => {
+        if (typeof val === 'number') {
+          proc.questionSums[qId] = (proc.questionSums[qId] || 0) + val;
+          proc.questionCounts[qId] = (proc.questionCounts[qId] || 0) + 1;
+
+          const qType = inferNumericType(qId, val, training.processQuestions);
+          if (!proc.distributions[qId]) {
+            proc.distributions[qId] = { k: 0, s: 0, b: 0, sb: 0, total: 0 };
+          }
+          updateDistributionCount(proc.distributions[qId], val, qType);
+
+          if (qType === 'star') {
+            proc.starSum += val;
+            proc.starCount += 1;
+          } else {
+            proc.sliderSum += val;
+            proc.sliderCount += 1;
+          }
+        }
+      });
+    }
+  }
+
+  stats.grandAverage = computeGrandAverageFromStats(stats, training);
+  stats.updatedAt = Date.now();
+  return stats;
+};
+
+export const computeTrainingStatsFromResponses = (
+  training: Training,
+  responses: Response[]
+): TrainingStats => {
+  const stats = createEmptyTrainingStats();
+  responses.forEach((resp) => {
+    applyResponseToStats(stats, training, resp);
+  });
+  stats.grandAverage = computeGrandAverageFromStats(stats, training);
+  stats.updatedAt = Date.now();
+  return stats;
 };
 
 // --- INITIALIZATION ---
-const ensureDefaults = async () => {
-    try {
-        const qCol = collection(db, 'global_questions');
-        const snap = await getDocs(query(qCol, limit(1)));
-        
-        if (snap.empty) {
-            const batch = writeBatch(db);
-            const defaults = [
-                { id: uuidv4(), label: 'Penguasaan Materi', type: 'star', category: 'facilitator', isDefault: true },
-                { id: uuidv4(), label: 'Metode Penyampaian', type: 'star', category: 'facilitator', isDefault: true },
-                { id: uuidv4(), label: 'Interaksi dengan Peserta', type: 'slider', category: 'facilitator', isDefault: true },
-                { id: uuidv4(), label: 'Kenyamanan Ruangan', type: 'star', category: 'process', isDefault: true },
-                { id: uuidv4(), label: 'Kualitas Konsumsi', type: 'star', category: 'process', isDefault: true },
-            ];
-            
-            defaults.forEach((item) => {
-                const ref = doc(db, 'global_questions', item.id);
-                // @ts-ignore
-                batch.set(ref, item);
-            });
-
-            const settingsRef = doc(db, 'settings', 'global');
-            const defaultSettings: AppSettings = {
-                waApiKey: 'EK2EfGtaTtnQxdwTnWW7',
-                waBaseUrl: 'https://api.fonnte.com/send',
-                waHeader: 'SIMEP - Laporan Evaluasi Otomatis --- UPT LATKESMAS MURNAJATI',
-                waFooter: 'Terima kasih telah memberikan yang terbaik !\nSIMEP (Sistem Informasi Monitoring dan Evaluasi Pelatihan).',
-                defaultTrainingDescription: 'Silakan isi evaluasi ini dengan objektif demi peningkatan kualitas pelatihan kami.',
-                isGuestBookOpen: false,
-                adminPassword: '12345',
-                superAdminPassword: 'supersimep',
-                deletePassword: 'adm123',
-                signatureTitle: 'Kepala Seksi Penyelenggaraan Pelatihan',
-                signatureName: 'MUNCUL WIYANA, S.Kep., Ns., M.Kep.',
-                signatureNIP: '19710124 199703 1 004'
-            };
-            batch.set(settingsRef, defaultSettings);
-            localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(defaultSettings));
-
-            await batch.commit();
-            console.log("Firebase initialized with defaults.");
-        }
-    } catch (e) {
-        console.error("Ensure defaults error:", e);
+const ensureDefaults = async (): Promise<void> => {
+  try {
+    if (localStorage.getItem(DEFAULTS_INITIALIZED_KEY) === 'true') {
+      return;
     }
-};
 
-// Call once
-ensureDefaults();
-
-// --- TRAININGS (Stale-While-Revalidate for Instant Load) ---
-
-export const getTrainings = async (): Promise<Training[]> => {
-    try {
-        let cached: Training[] = [];
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        // Background sync
-        getDocs(query(collection(db, 'trainings'), orderBy('createdAt', 'desc')))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as Training);
-                localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(fresh));
-            })
-            .catch(err => console.error("Background trainings sync error:", err));
-
-        if (cached.length > 0) return cached;
-
-        const q = query(collection(db, 'trainings'), orderBy('createdAt', 'desc'));
-        const snapshot = await getDocs(q);
-        const fresh = snapshot.docs.map(doc => doc.data() as Training);
-        localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        console.error("Error getting trainings:", error);
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveTraining = async (training: Training): Promise<void> => {
-    if (!training.accessCode) training.accessCode = Math.random().toString(36).substring(2, 7).toUpperCase();
-    try {
-        const cleanTraining = sanitizeData(training);
-        await setDoc(doc(db, 'trainings', training.id), cleanTraining);
-        
-        // Update cache
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
-            let cached: Training[] = cachedStr ? JSON.parse(cachedStr) : [];
-            const idx = cached.findIndex(t => t.id === training.id);
-            if (idx >= 0) {
-                cached[idx] = training;
-            } else {
-                cached.unshift(training);
-            }
-            localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(cached));
-            localStorage.setItem(CACHE_KEYS.TRAINING_PREFIX + training.id, JSON.stringify(training));
-        } catch (e) {}
-    } catch (error) {
-        console.error("Error saving training:", error);
-        throw error;
-    }
-};
-
-export const deleteTraining = async (id: string): Promise<void> => {
-    try {
-        await deleteDoc(doc(db, 'trainings', id));
-        
-        const respQuery = query(collection(db, 'responses'), where('trainingId', '==', id));
-        const respSnap = await getDocs(respQuery);
-        
-        const batch = writeBatch(db);
-        respSnap.forEach((doc) => {
-            batch.delete(doc.ref);
-        });
-        await batch.commit();
-
-        // Update cache
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
-            if (cachedStr) {
-                let cached: Training[] = JSON.parse(cachedStr);
-                cached = cached.filter(t => t.id !== id);
-                localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(cached));
-            }
-            localStorage.removeItem(CACHE_KEYS.TRAINING_PREFIX + id);
-        } catch (e) {}
-    } catch (error) {
-        console.error("Error deleting training:", error);
-        throw error;
-    }
-};
-
-export const getTrainingById = async (id: string): Promise<Training | undefined> => {
-    try {
-        let cached: Training | undefined = undefined;
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAINING_PREFIX + id);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        // Background sync
-        getDoc(doc(db, 'trainings', id))
-            .then(docSnap => {
-                if (docSnap.exists()) {
-                    const fresh = docSnap.data() as Training;
-                    localStorage.setItem(CACHE_KEYS.TRAINING_PREFIX + id, JSON.stringify(fresh));
-                }
-            })
-            .catch(err => console.error("Background training by id sync error:", err));
-
-        if (cached) return cached;
-
-        const docRef = doc(db, 'trainings', id);
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-            const fresh = docSnap.data() as Training;
-            localStorage.setItem(CACHE_KEYS.TRAINING_PREFIX + id, JSON.stringify(fresh));
-            return fresh;
-        }
-        return undefined;
-    } catch (error) {
-        console.error("Error getting training by ID:", error);
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAINING_PREFIX + id);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return undefined;
-    }
-};
-
-export const getTrainingByCode = async (code: string): Promise<Training | undefined> => {
-    try {
-        // Check in cached trainings first
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
-            if (cachedStr) {
-                const cached: Training[] = JSON.parse(cachedStr);
-                const found = cached.find(t => t.accessCode === code.toUpperCase());
-                if (found) return found;
-            }
-        } catch (e) {}
-
-        const q = query(collection(db, 'trainings'), where('accessCode', '==', code.toUpperCase()), limit(1));
-        const snapshot = await getDocs(q);
-        if (!snapshot.empty) {
-            return snapshot.docs[0].data() as Training;
-        }
-        return undefined;
-    } catch (error) {
-        console.error("Error getting training by code:", error);
-        return undefined;
-    }
-};
-
-// --- RESPONSES ---
-
-const RESPONSES_CACHE_PREFIX = 'simep_cache_responses_v1_';
-
-export const getResponses = async (trainingId: string): Promise<Response[]> => {
-    const cacheKey = RESPONSES_CACHE_PREFIX + trainingId;
-    try {
-        let cached: Response[] = [];
-        try {
-            const cachedStr = localStorage.getItem(cacheKey);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        // Background sync
-        getDocs(query(collection(db, 'responses'), where('trainingId', '==', trainingId)))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as Response);
-                localStorage.setItem(cacheKey, JSON.stringify(fresh));
-            })
-            .catch(err => {});
-
-        if (cached.length > 0) return cached;
-
-        const q = query(collection(db, 'responses'), where('trainingId', '==', trainingId));
-        const snapshot = await getDocs(q);
-        const fresh = snapshot.docs.map(doc => doc.data() as Response);
-        localStorage.setItem(cacheKey, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        console.error("Error getting responses:", error);
-        try {
-            const cachedStr = localStorage.getItem(cacheKey);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveResponse = async (response: Response): Promise<void> => {
-    try {
-        const cleanResponse = sanitizeData(response);
-        await setDoc(doc(db, 'responses', response.id), cleanResponse);
-
-        try {
-            const cacheKey = RESPONSES_CACHE_PREFIX + response.trainingId;
-            const cachedStr = localStorage.getItem(cacheKey);
-            let cached: Response[] = cachedStr ? JSON.parse(cachedStr) : [];
-            const idx = cached.findIndex(r => r.id === response.id);
-            if (idx >= 0) {
-                cached[idx] = response;
-            } else {
-                cached.push(response);
-            }
-            localStorage.setItem(cacheKey, JSON.stringify(cached));
-        } catch (e) {}
-    } catch (error) {
-        console.error("Error saving response:", error);
-        throw error;
-    }
-};
-
-export const checkParticipantLimitReached = async (
-    trainingId: string, 
-    limitVal: number, 
-    type: 'facilitator' | 'process', 
-    targetName?: string, 
-    targetSubject?: string
-): Promise<boolean> => {
-    try {
-        const coll = collection(db, 'responses');
-        let q;
-
-        if (type === 'facilitator') {
-            q = query(
-                coll,
-                where('trainingId', '==', trainingId),
-                where('type', '==', 'facilitator'),
-                where('targetName', '==', targetName),
-                where('targetSubject', '==', targetSubject)
-            );
-        } else {
-            q = query(
-                coll,
-                where('trainingId', '==', trainingId),
-                where('type', '==', 'process')
-            );
-        }
-
-        const snapshot = await getCountFromServer(q);
-        return snapshot.data().count >= limitVal;
-    } catch (error) {
-        console.error("Error checking participant limit:", error);
-        return false;
-    }
-};
-
-export const deleteFacilitatorResponses = async (trainingId: string, facilitatorName: string): Promise<void> => {
-    try {
-        const q = query(
-            collection(db, 'responses'), 
-            where('trainingId', '==', trainingId),
-            where('type', '==', 'facilitator')
-        );
-        
-        const snapshot = await getDocs(q);
-        if (snapshot.empty) return;
-
-        const targetLower = facilitatorName.trim().toLowerCase();
-        const batch = writeBatch(db);
-        let count = 0;
-
-        snapshot.docs.forEach((doc) => {
-            const data = doc.data() as Response;
-            if (data.targetName && data.targetName.trim().toLowerCase() === targetLower) {
-                batch.delete(doc.ref);
-                count++;
-            }
-        });
-
-        if (count > 0) {
-            await batch.commit();
-        }
-    } catch (error) {
-        console.error("Error deleting facilitator responses:", error);
-        throw error;
-    }
-};
-
-export const renameFacilitator = async (trainingId: string, oldName: string, newName: string): Promise<void> => {
-    try {
-        const batch = writeBatch(db);
-        const oldNameLower = oldName.trim().toLowerCase();
-
-        const trainingRef = doc(db, 'trainings', trainingId);
-        const trainingSnap = await getDoc(trainingRef);
-        
-        if (!trainingSnap.exists()) throw new Error("Pelatihan tidak ditemukan");
-        
-        const trainingData = trainingSnap.data() as Training;
-        const updatedFacilitators = trainingData.facilitators.map(f => 
-            f.name.trim().toLowerCase() === oldNameLower ? { ...f, name: newName } : f
-        );
-        
-        batch.update(trainingRef, { facilitators: updatedFacilitators });
-
-        const q = query(
-            collection(db, 'responses'), 
-            where('trainingId', '==', trainingId),
-            where('type', '==', 'facilitator')
-        );
-        const snapshot = await getDocs(q);
-
-        snapshot.docs.forEach((doc) => {
-            const data = doc.data() as Response;
-            if (data.targetName && data.targetName.trim().toLowerCase() === oldNameLower) {
-                batch.update(doc.ref, { targetName: newName });
-            }
-        });
-
-        await batch.commit();
-    } catch (error) {
-        console.error("Error renaming facilitator:", error);
-        throw error;
-    }
-};
-
-export const toggleFacilitatorVisibility = async (trainingId: string, facilitatorName: string, isHidden: boolean): Promise<void> => {
-    try {
-        const trainingRef = doc(db, 'trainings', trainingId);
-        const trainingSnap = await getDoc(trainingRef);
-        
-        if (!trainingSnap.exists()) throw new Error("Pelatihan tidak ditemukan");
-        
-        const trainingData = trainingSnap.data() as Training;
-        const targetLower = facilitatorName.trim().toLowerCase();
-
-        const updatedFacilitators = trainingData.facilitators.map(f => 
-            f.name.trim().toLowerCase() === targetLower ? { ...f, isHidden: isHidden } : f
-        );
-        
-        await setDoc(trainingRef, { ...trainingData, facilitators: updatedFacilitators });
-    } catch (error) {
-        console.error("Error toggling visibility:", error);
-        throw error;
-    }
-};
-
-export const hideFacilitatorQuestions = async (
-    trainingId: string, 
-    facilitatorName: string, 
-    subject: string, 
-    questionIdsToHide: string[]
-): Promise<void> => {
-    try {
-        const trainingRef = doc(db, 'trainings', trainingId);
-        const trainingSnap = await getDoc(trainingRef);
-        if (!trainingSnap.exists()) throw new Error("Pelatihan tidak ditemukan");
-        
-        const trainingData = trainingSnap.data() as Training;
-        const nameLower = facilitatorName.trim().toLowerCase();
-        const subjectLower = subject.trim().toLowerCase();
-
-        const updatedFacilitators = trainingData.facilitators.map(f => {
-            if (f.name.trim().toLowerCase() === nameLower && f.subject.trim().toLowerCase() === subjectLower) {
-                const currentHidden = f.hiddenQuestionIds || [];
-                const newHidden = Array.from(new Set([...currentHidden, ...questionIdsToHide]));
-                return { ...f, hiddenQuestionIds: newHidden };
-            }
-            return f;
-        });
-        
-        await setDoc(trainingRef, { ...trainingData, facilitators: updatedFacilitators });
-    } catch (error) {
-        console.error("Error hiding specific questions:", error);
-        throw error;
-    }
-};
-
-export const updateFacilitatorQuestionLabel = async (
-    trainingId: string, 
-    facilitatorName: string, 
-    subject: string, 
-    questionId: string,
-    newLabel: string
-): Promise<void> => {
-    try {
-        const trainingRef = doc(db, 'trainings', trainingId);
-        const trainingSnap = await getDoc(trainingRef);
-        if (!trainingSnap.exists()) throw new Error("Pelatihan tidak ditemukan");
-        
-        const trainingData = trainingSnap.data() as Training;
-        const nameLower = facilitatorName.trim().toLowerCase();
-        const subjectLower = subject.trim().toLowerCase();
-
-        const updatedFacilitators = trainingData.facilitators.map(f => {
-            if (f.name.trim().toLowerCase() === nameLower && f.subject.trim().toLowerCase() === subjectLower) {
-                const currentLabels = f.customLabels || {};
-                const newLabels = { ...currentLabels, [questionId]: newLabel };
-                return { ...f, customLabels: newLabels };
-            }
-            return f;
-        });
-        
-        await setDoc(trainingRef, { ...trainingData, facilitators: updatedFacilitators });
-    } catch (error) {
-        console.error("Error updating question label:", error);
-        throw error;
-    }
-};
-
-export const updateFacilitatorSubject = async (
-    trainingId: string, 
-    facilitatorName: string, 
-    oldSubject: string, 
-    newSubject: string
-): Promise<void> => {
-    try {
-        if (oldSubject === newSubject) return;
-        const batch = writeBatch(db);
-        const nameLower = facilitatorName.trim().toLowerCase();
-        const subjectLower = oldSubject.trim().toLowerCase();
-
-        const trainingRef = doc(db, 'trainings', trainingId);
-        const trainingSnap = await getDoc(trainingRef);
-        if (!trainingSnap.exists()) throw new Error("Pelatihan tidak ditemukan");
-        
-        const trainingData = trainingSnap.data() as Training;
-        
-        const updatedFacilitators = trainingData.facilitators.map(f => 
-            (f.name.trim().toLowerCase() === nameLower && f.subject.trim().toLowerCase() === subjectLower) 
-                ? { ...f, subject: newSubject } 
-                : f
-        );
-        
-        batch.update(trainingRef, { facilitators: updatedFacilitators });
-
-        const q = query(
-            collection(db, 'responses'), 
-            where('trainingId', '==', trainingId),
-            where('type', '==', 'facilitator')
-        );
-        const snapshot = await getDocs(q);
-
-        snapshot.docs.forEach((doc) => {
-            const data = doc.data() as Response;
-            if (
-                data.targetName && data.targetName.trim().toLowerCase() === nameLower &&
-                data.targetSubject && data.targetSubject.trim().toLowerCase() === subjectLower
-            ) {
-                batch.update(doc.ref, { targetSubject: newSubject });
-            }
-        });
-
-        await batch.commit();
-    } catch (error) {
-        console.error("Error updating subject:", error);
-        throw error;
-    }
-};
-
-export const updateFacilitatorsOrder = async (trainingId: string, facilitators: Facilitator[]): Promise<void> => {
-    try {
-        const trainingRef = doc(db, 'trainings', trainingId);
-        await setDoc(trainingRef, { facilitators: facilitators }, { merge: true });
-    } catch (error) {
-        console.error("Error updating facilitator order:", error);
-        throw error;
-    }
-};
-
-export const updateResponseMetadata = async (
-    trainingId: string, 
-    oldName: string, 
-    oldSubject: string, 
-    newName: string, 
-    newSubject: string
-): Promise<void> => {
-    try {
-        if (oldName === newName && oldSubject === newSubject) return;
-
-        const q = query(
-            collection(db, 'responses'),
-            where('trainingId', '==', trainingId),
-            where('type', '==', 'facilitator')
-        );
-
-        const snapshot = await getDocs(q);
-        if (snapshot.empty) return;
-
-        const batch = writeBatch(db);
-        const oldNameLower = oldName.trim().toLowerCase();
-        const oldSubjectLower = oldSubject.trim().toLowerCase();
-
-        snapshot.docs.forEach((doc) => {
-            const data = doc.data() as Response;
-            if (
-                data.targetName && data.targetName.trim().toLowerCase() === oldNameLower &&
-                data.targetSubject && data.targetSubject.trim().toLowerCase() === oldSubjectLower
-            ) {
-                batch.update(doc.ref, { 
-                    targetName: newName,
-                    targetSubject: newSubject
-                });
-            }
-        });
-
-        await batch.commit();
-    } catch (error) {
-        console.error("Error updating response metadata:", error);
-        throw error;
-    }
-};
-
-export const toggleResponseCommentVisibility = async (responseId: string, questionId: string, isHidden: boolean): Promise<void> => {
-    try {
-        const responseRef = doc(db, 'responses', responseId);
-        const responseSnap = await getDoc(responseRef);
-        if (!responseSnap.exists()) return;
-        
-        const data = responseSnap.data() as Response;
-        const currentHidden = data.hiddenAnswers || [];
-        
-        let newHidden = currentHidden;
-        if (isHidden) {
-            if (!newHidden.includes(questionId)) newHidden.push(questionId);
-        } else {
-            newHidden = newHidden.filter(id => id !== questionId);
-        }
-        
-        await setDoc(responseRef, { hiddenAnswers: newHidden }, { merge: true });
-    } catch (error) {
-        console.error("Error toggling comment visibility:", error);
-        throw error;
-    }
-};
-
-// --- GLOBAL QUESTIONS (With Cache) ---
-
-export const getGlobalQuestions = async (): Promise<GlobalQuestion[]> => {
-    try {
-        let cached: GlobalQuestion[] = [];
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.GLOBAL_QUESTIONS);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        getDocs(collection(db, 'global_questions'))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as GlobalQuestion);
-                localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(fresh));
-            })
-            .catch(err => {});
-
-        if (cached.length > 0) return cached;
-
-        const snapshot = await getDocs(collection(db, 'global_questions'));
-        const fresh = snapshot.docs.map(doc => doc.data() as GlobalQuestion);
-        localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.GLOBAL_QUESTIONS);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveGlobalQuestion = async (question: GlobalQuestion): Promise<void> => {
-    const cleanQuestion = sanitizeData(question);
-    await setDoc(doc(db, 'global_questions', question.id), cleanQuestion);
-    try {
-        const gq = await getGlobalQuestions();
-        const idx = gq.findIndex(q => q.id === question.id);
-        if (idx >= 0) gq[idx] = question; else gq.push(question);
-        localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(gq));
-    } catch (e) {}
-};
-
-export const deleteGlobalQuestion = async (id: string): Promise<void> => {
-    await deleteDoc(doc(db, 'global_questions', id));
-    try {
-        const gq = await getGlobalQuestions();
-        const filtered = gq.filter(q => q.id !== id);
-        localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(filtered));
-    } catch (e) {}
-};
-
-// --- THEMES (With Cache) ---
-
-export const getThemes = async (): Promise<TrainingTheme[]> => {
-    try {
-        let cached: TrainingTheme[] = [];
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        getDocs(collection(db, 'themes'))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as TrainingTheme);
-                localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(fresh));
-            })
-            .catch(err => {});
-
-        if (cached.length > 0) return cached;
-
-        const snapshot = await getDocs(collection(db, 'themes'));
-        const fresh = snapshot.docs.map(doc => doc.data() as TrainingTheme);
-        localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveTheme = async (theme: TrainingTheme): Promise<void> => {
-    const cleanTheme = sanitizeData(theme);
-    await setDoc(doc(db, 'themes', theme.id), cleanTheme);
-    try {
-        const themes = await getThemes();
-        const idx = themes.findIndex(t => t.id === theme.id);
-        if (idx >= 0) themes[idx] = theme; else themes.push(theme);
-        localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(themes));
-    } catch (e) {}
-};
-
-export const deleteTheme = async (id: string): Promise<void> => {
-    await deleteDoc(doc(db, 'themes', id));
-    try {
-        const themes = await getThemes();
-        const filtered = themes.filter(t => t.id !== id);
-        localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(filtered));
-    } catch (e) {}
-};
-
-// --- CONTACTS (With Cache) ---
-
-export const getContacts = async (): Promise<Contact[]> => {
-    try {
-        let cached: Contact[] = [];
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        getDocs(query(collection(db, 'contacts'), orderBy('name')))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as Contact);
-                localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(fresh));
-            })
-            .catch(err => {});
-
-        if (cached.length > 0) return cached;
-
-        const q = query(collection(db, 'contacts'), orderBy('name'));
-        const snapshot = await getDocs(q);
-        const fresh = snapshot.docs.map(doc => doc.data() as Contact);
-        localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveContact = async (contact: Contact): Promise<void> => {
-    const cleanContact = sanitizeData(contact);
-    await setDoc(doc(db, 'contacts', contact.id), cleanContact);
-    try {
-        const contacts = await getContacts();
-        const idx = contacts.findIndex(c => c.id === contact.id);
-        if (idx >= 0) contacts[idx] = contact; else contacts.push(contact);
-        localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(contacts));
-    } catch (e) {}
-};
-
-export const deleteContact = async (id: string): Promise<void> => {
-    await deleteDoc(doc(db, 'contacts', id));
-    try {
-        const contacts = await getContacts();
-        const filtered = contacts.filter(c => c.id !== id);
-        localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(filtered));
-    } catch (e) {}
-};
-
-// --- GUEST BOOK (With Cache) ---
-
-export const getGuestEntries = async (): Promise<GuestEntry[]> => {
-    try {
-        let cached: GuestEntry[] = [];
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.GUEST_ENTRIES);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        getDocs(query(collection(db, 'guest_entries'), orderBy('timestamp', 'desc')))
-            .then(snapshot => {
-                const fresh = snapshot.docs.map(doc => doc.data() as GuestEntry);
-                localStorage.setItem(CACHE_KEYS.GUEST_ENTRIES, JSON.stringify(fresh));
-            })
-            .catch(err => {});
-
-        if (cached.length > 0) return cached;
-
-        const q = query(collection(db, 'guest_entries'), orderBy('timestamp', 'desc'));
-        const snapshot = await getDocs(q);
-        const fresh = snapshot.docs.map(doc => doc.data() as GuestEntry);
-        localStorage.setItem(CACHE_KEYS.GUEST_ENTRIES, JSON.stringify(fresh));
-        return fresh;
-    } catch (error) {
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.GUEST_ENTRIES);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return [];
-    }
-};
-
-export const saveGuestEntry = async (entry: GuestEntry): Promise<void> => {
-    const cleanEntry = sanitizeData(entry);
-    await setDoc(doc(db, 'guest_entries', entry.id), cleanEntry);
-    try {
-        const entries = await getGuestEntries();
-        entries.unshift(entry);
-        localStorage.setItem(CACHE_KEYS.GUEST_ENTRIES, JSON.stringify(entries));
-    } catch (e) {}
-};
-
-export const clearGuestEntries = async (): Promise<void> => {
-    const snapshot = await getDocs(collection(db, 'guest_entries'));
-    const batch = writeBatch(db);
-    snapshot.docs.forEach((doc) => {
-        batch.delete(doc.ref);
-    });
-    await batch.commit();
-    localStorage.removeItem(CACHE_KEYS.GUEST_ENTRIES);
-};
-
-// --- SETTINGS (With Cache) ---
-
-export const getSettings = async (): Promise<AppSettings> => {
-    const defaultAppSettings: AppSettings = {
+    const qCol = collection(db, 'global_questions');
+    const snap = await getDocs(query(qCol, limit(1)));
+
+    if (snap.empty) {
+      const batch = writeBatch(db);
+      const defaults = [
+        { id: uuidv4(), label: 'Penguasaan Materi', type: 'star', category: 'facilitator', isDefault: true },
+        { id: uuidv4(), label: 'Metode Penyampaian', type: 'star', category: 'facilitator', isDefault: true },
+        { id: uuidv4(), label: 'Interaksi dengan Peserta', type: 'slider', category: 'facilitator', isDefault: true },
+        { id: uuidv4(), label: 'Kenyamanan Ruangan', type: 'star', category: 'process', isDefault: true },
+        { id: uuidv4(), label: 'Kualitas Konsumsi', type: 'star', category: 'process', isDefault: true },
+      ];
+
+      defaults.forEach((item) => {
+        const ref = doc(db, 'global_questions', item.id);
+        batch.set(ref, item);
+      });
+
+      const settingsRef = doc(db, 'settings', 'global');
+      const defaultSettings: AppSettings = {
         waApiKey: 'EK2EfGtaTtnQxdwTnWW7',
         waBaseUrl: 'https://api.fonnte.com/send',
         waHeader: 'SIMEP - Laporan Evaluasi Otomatis --- UPT LATKESMAS MURNAJATI',
-        waFooter: 'Terima kasih telah memberikan yang terbaik !\nSIMEP (Sistem Informasi Monitoring dan Evaluasi Pelatihan).',
-        defaultTrainingDescription: 'Silakan isi evaluasi ini dengan objektif demi peningkatan kualitas pelatihan kami.',
+        waFooter:
+          'Terima kasih telah memberikan yang terbaik !\nSIMEP (Sistem Informasi Monitoring dan Evaluasi Pelatihan).',
+        defaultTrainingDescription:
+          'Silakan isi evaluasi ini dengan objektif demi peningkatan kualitas pelatihan kami.',
         isGuestBookOpen: false,
         adminPassword: '12345',
         superAdminPassword: 'supersimep',
         deletePassword: 'adm123',
         signatureTitle: 'Kepala Seksi Penyelenggaraan Pelatihan',
         signatureName: 'MUNCUL WIYANA, S.Kep., Ns., M.Kep.',
-        signatureNIP: '19710124 199703 1 004'
+        signatureNIP: '19710124 199703 1 004',
+      };
+      batch.set(settingsRef, defaultSettings);
+      localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(defaultSettings));
+
+      await batch.commit();
+    }
+
+    localStorage.setItem(DEFAULTS_INITIALIZED_KEY, 'true');
+  } catch (e) {
+    console.error('Ensure defaults error:', e);
+  }
+};
+
+ensureDefaults();
+
+// --- TRAININGS ---
+
+export interface FetchOptions<T> {
+  forceRefresh?: boolean;
+  onFreshData?: (data: T) => void;
+}
+
+const updateLocalTrainingCache = (training: Training): void => {
+  try {
+    localStorage.setItem(CACHE_KEYS.TRAINING_PREFIX + training.id, JSON.stringify(training));
+    const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
+    if (cachedStr) {
+      const cached: Training[] = JSON.parse(cachedStr);
+      const idx = cached.findIndex((t) => t.id === training.id);
+      if (idx >= 0) {
+        cached[idx] = training;
+      } else {
+        cached.unshift(training);
+      }
+      localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(cached));
+    }
+  } catch (e) {
+    // Ignore storage quota errors
+  }
+};
+
+export const getTrainings = async (options?: FetchOptions<Training[]>): Promise<Training[]> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: Training[] = [];
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<Training[]> => {
+      const q = query(collection(db, 'trainings'), orderBy('createdAt', 'desc'));
+      const snapshot = await getDocs(q);
+      const fresh = snapshot.docs.map((d) => d.data() as Training);
+      try {
+        localStorage.setItem(CACHE_KEYS.TRAININGS, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
     };
 
-    try {
-        let cached: AppSettings | undefined = undefined;
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.SETTINGS);
-            if (cachedStr) cached = JSON.parse(cachedStr);
-        } catch (e) {}
-
-        getDoc(doc(db, 'settings', 'global'))
-            .then(docSnap => {
-                if (docSnap.exists()) {
-                    const fresh = docSnap.data() as AppSettings;
-                    localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(fresh));
-                }
-            })
-            .catch(err => {});
-
-        if (cached) return cached;
-
-        const docRef = doc(db, 'settings', 'global');
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-            const data = docSnap.data() as AppSettings;
-            if (!data.waApiKey) data.waApiKey = 'EK2EfGtaTtnQxdwTnWW7';
-            if (!data.waHeader || data.waHeader === 'SIMEP Report') data.waHeader = 'SIMEP - Laporan Evaluasi Otomatis --- UPT LATKESMAS MURNAJATI';
-            if (!data.waFooter || data.waFooter === 'Terima Kasih') data.waFooter = 'Terima kasih telah memberikan yang terbaik !\nSIMEP (Sistem Informasi Monitoring dan Evaluasi Pelatihan).';
-            if (!data.defaultTrainingDescription || data.defaultTrainingDescription === 'Silakan isi evaluasi.') data.defaultTrainingDescription = 'Silakan isi evaluasi ini dengan objektif demi peningkatan kualitas pelatihan kami.';
-            localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(data));
-            return data;
-        }
-        return defaultAppSettings;
-    } catch (error) {
-        try {
-            const cachedStr = localStorage.getItem(CACHE_KEYS.SETTINGS);
-            if (cachedStr) return JSON.parse(cachedStr);
-        } catch (e) {}
-        return defaultAppSettings;
+    if (cached.length > 0 && !forceRefresh) {
+      fetchFresh().catch((err) => console.error('Background trainings sync error:', err));
+      return cached;
     }
+
+    return await fetchFresh();
+  } catch (error) {
+    console.error('Error getting trainings:', error);
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return [];
+  }
+};
+
+export const saveTraining = async (training: Training): Promise<void> => {
+  if (!training.accessCode) {
+    training.accessCode = Math.random().toString(36).substring(2, 7).toUpperCase();
+  }
+  try {
+    // Recompute grandAverage if stats exist (questions/hidden flags might have changed)
+    if (training.stats && training.stats.version === STATS_VERSION) {
+      training.stats.grandAverage = computeGrandAverageFromStats(training.stats, training);
+      training.stats.updatedAt = Date.now();
+    }
+
+    const cleanTraining = sanitizeData(training);
+    await setDoc(doc(db, 'trainings', training.id), cleanTraining);
+    updateLocalTrainingCache(cleanTraining);
+  } catch (error) {
+    console.error('Error saving training:', error);
+    throw error;
+  }
+};
+
+export const markTargetReported = async (
+  trainingId: string,
+  reportKey: string,
+  isLegacyProcess = false
+): Promise<void> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const updates: Record<string, boolean> = {
+      [`reportedTargets.${reportKey}`]: true,
+    };
+    if (isLegacyProcess) {
+      updates.processReported = true;
+    }
+    await updateDoc(trainingRef, updates);
+  } catch (error) {
+    console.error('Error marking target reported:', error);
+  }
+};
+
+export const deleteTraining = async (id: string): Promise<void> => {
+  try {
+    await deleteDoc(doc(db, 'trainings', id));
+
+    const respQuery = query(collection(db, 'responses'), where('trainingId', '==', id));
+    const respSnap = await getDocs(respQuery);
+
+    // Chunk deletes in batches of 450 (Firestore batch limit is 500)
+    const docs = respSnap.docs;
+    for (let i = 0; i < docs.length; i += 450) {
+      const batch = writeBatch(db);
+      docs.slice(i, i + 450).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
+      if (cachedStr) {
+        const cached: Training[] = JSON.parse(cachedStr);
+        localStorage.setItem(
+          CACHE_KEYS.TRAININGS,
+          JSON.stringify(cached.filter((t) => t.id !== id))
+        );
+      }
+      localStorage.removeItem(CACHE_KEYS.TRAINING_PREFIX + id);
+    } catch (e) {}
+  } catch (error) {
+    console.error('Error deleting training:', error);
+    throw error;
+  }
+};
+
+export const getTrainingById = async (
+  id: string,
+  options?: FetchOptions<Training | undefined>
+): Promise<Training | undefined> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: Training | undefined = undefined;
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.TRAINING_PREFIX + id);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<Training | undefined> => {
+      const docRef = doc(db, 'trainings', id);
+      const docSnap = await getDoc(docRef);
+      if (docSnap.exists()) {
+        const fresh = docSnap.data() as Training;
+        updateLocalTrainingCache(fresh);
+        if (onFreshData) onFreshData(fresh);
+        return fresh;
+      }
+      if (onFreshData) onFreshData(undefined);
+      return undefined;
+    };
+
+    if (cached && !forceRefresh) {
+      fetchFresh().catch((err) => console.error('Background training sync error:', err));
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    console.error('Error getting training by ID:', error);
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.TRAINING_PREFIX + id);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return undefined;
+  }
+};
+
+export const getTrainingByCode = async (code: string): Promise<Training | undefined> => {
+  try {
+    const upperCode = code.toUpperCase();
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.TRAININGS);
+      if (cachedStr) {
+        const cached: Training[] = JSON.parse(cachedStr);
+        const found = cached.find((t) => t.accessCode === upperCode);
+        if (found) return found;
+      }
+    } catch (e) {}
+
+    const q = query(collection(db, 'trainings'), where('accessCode', '==', upperCode), limit(1));
+    const snapshot = await getDocs(q);
+    if (!snapshot.empty) {
+      const training = snapshot.docs[0].data() as Training;
+      updateLocalTrainingCache(training);
+      return training;
+    }
+    return undefined;
+  } catch (error) {
+    console.error('Error getting training by code:', error);
+    return undefined;
+  }
+};
+
+// --- BACKFILL / RECALCULATE STATS ---
+
+export const recalculateTrainingStats = async (
+  trainingId: string
+): Promise<Training | undefined> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+    if (!trainingSnap.exists()) return undefined;
+
+    const training = trainingSnap.data() as Training;
+    const responses = await getResponses(trainingId);
+    const newStats = computeTrainingStatsFromResponses(training, responses);
+    const cleanStats = sanitizeData(newStats);
+
+    await updateDoc(trainingRef, { stats: cleanStats });
+    const updatedTraining: Training = { ...training, stats: cleanStats };
+    updateLocalTrainingCache(updatedTraining);
+    return updatedTraining;
+  } catch (error) {
+    console.error('Error recalculating training stats:', error);
+    throw error;
+  }
+};
+
+// --- RESPONSES (FILTERED QUERIES & PAGINATION) ---
+
+// Used ONLY for full exports, orphan restoration, and stats backfill
+export const getResponses = async (trainingId: string): Promise<Response[]> => {
+  try {
+    const q = query(collection(db, 'responses'), where('trainingId', '==', trainingId));
+    const snapshot = await getDocs(q);
+    return snapshot.docs.map((d) => d.data() as Response);
+  } catch (error) {
+    console.error('Error getting responses:', error);
+    return [];
+  }
+};
+
+export interface PaginatedCommentsParams {
+  trainingId: string;
+  type: 'facilitator' | 'process';
+  targetName?: string;
+  targetSubject?: string;
+  pageSize?: number;
+  cursorDoc?: QueryDocumentSnapshot<DocumentData> | null;
+  fallbackOffset?: number;
+}
+
+export interface PaginatedCommentsResult {
+  items: Response[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  nextFallbackOffset: number;
+  hasMore: boolean;
+  usedFallbackIndex: boolean;
+}
+
+export const getPaginatedComments = async ({
+  trainingId,
+  type,
+  targetName,
+  targetSubject,
+  pageSize = COMMENTS_PAGE_SIZE,
+  cursorDoc = null,
+  fallbackOffset = 0,
+}: PaginatedCommentsParams): Promise<PaginatedCommentsResult> => {
+  try {
+    const coll = collection(db, 'responses');
+    const constraints = [
+      where('trainingId', '==', trainingId),
+      where('type', '==', type),
+      ...(type === 'facilitator' && targetName ? [where('targetName', '==', targetName)] : []),
+      ...(type === 'facilitator' && targetSubject ? [where('targetSubject', '==', targetSubject)] : []),
+      orderBy('timestamp', 'desc'),
+      ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+      limit(pageSize + 1),
+    ];
+
+    const q = query(coll, ...constraints);
+    const snapshot = await getDocs(q);
+    const hasMore = snapshot.docs.length > pageSize;
+    const docs = hasMore ? snapshot.docs.slice(0, pageSize) : snapshot.docs;
+
+    return {
+      items: docs.map((d) => d.data() as Response),
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      nextFallbackOffset: fallbackOffset + docs.length,
+      hasMore,
+      usedFallbackIndex: false,
+    };
+  } catch (error: unknown) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (errMsg.includes('index') || errMsg.includes('failed-precondition')) {
+      console.warn(
+        'Firestore composite index missing for paginated comments query; using filtered fallback:',
+        errMsg
+      );
+      const q = query(
+        collection(db, 'responses'),
+        where('trainingId', '==', trainingId),
+        where('type', '==', type)
+      );
+      const snapshot = await getDocs(q);
+      let all = snapshot.docs.map((d) => d.data() as Response);
+
+      if (type === 'facilitator') {
+        const nameLower = (targetName || '').trim().toLowerCase();
+        const subjLower = (targetSubject || '').trim().toLowerCase();
+        all = all.filter(
+          (r) =>
+            (!targetName || (r.targetName || '').trim().toLowerCase() === nameLower) &&
+            (!targetSubject || (r.targetSubject || '').trim().toLowerCase() === subjLower)
+        );
+      }
+
+      all.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      const slice = all.slice(fallbackOffset, fallbackOffset + pageSize);
+      return {
+        items: slice,
+        lastDoc: null,
+        nextFallbackOffset: fallbackOffset + slice.length,
+        hasMore: fallbackOffset + slice.length < all.length,
+        usedFallbackIndex: true,
+      };
+    }
+
+    console.error('Error getting paginated comments:', error);
+    return {
+      items: [],
+      lastDoc: null,
+      nextFallbackOffset: fallbackOffset,
+      hasMore: false,
+      usedFallbackIndex: false,
+    };
+  }
+};
+
+export const getLatestCommentsForAutoReport = async (
+  trainingId: string,
+  type: 'facilitator' | 'process',
+  targetName?: string,
+  targetSubject?: string
+): Promise<Response[]> => {
+  const res = await getPaginatedComments({
+    trainingId,
+    type,
+    targetName,
+    targetSubject,
+    pageSize: 10,
+  });
+  return res.items;
+};
+
+export const saveResponse = async (response: Response): Promise<void> => {
+  try {
+    const cleanResponse = sanitizeData(response);
+    await setDoc(doc(db, 'responses', response.id), cleanResponse);
+  } catch (error) {
+    console.error('Error saving response:', error);
+    throw error;
+  }
+};
+
+export interface SubmitEvaluationResult {
+  success: boolean;
+  limitReachedTarget?: { name: string; subject?: string };
+  updatedTraining?: Training;
+}
+
+// ATOMIC TRANSACTION: Saves 1 or multiple (Team Facilitator) responses + updates TrainingStats safely
+export const submitResponsesWithStats = async (
+  trainingId: string,
+  responsesToSave: Response[],
+  options?: { enforceLimit?: boolean }
+): Promise<SubmitEvaluationResult> => {
+  const { enforceLimit = true } = options || {};
+  const trainingRef = doc(db, 'trainings', trainingId);
+
+  // Pre-check server count if legacy training has no stats yet & limit is enforced
+  const preTrainingSnap = await getDoc(trainingRef);
+  if (!preTrainingSnap.exists()) {
+    throw new Error('Pelatihan tidak ditemukan');
+  }
+  const preTraining = preTrainingSnap.data() as Training;
+  const limitVal = preTraining.participantLimit || 0;
+
+  if (enforceLimit && limitVal > 0 && (!preTraining.stats || preTraining.stats.version !== STATS_VERSION)) {
+    for (const r of responsesToSave) {
+      const reached = await checkParticipantLimitReached(
+        trainingId,
+        limitVal,
+        r.type,
+        r.targetName,
+        r.targetSubject
+      );
+      if (reached) {
+        return {
+          success: false,
+          limitReachedTarget: { name: r.targetName || 'Penyelenggaraan', subject: r.targetSubject },
+        };
+      }
+    }
+  }
+
+  let finalTraining: Training | undefined = undefined;
+
+  const txResult = await runTransaction(db, async (tx) => {
+    // 1. ALL READS FIRST
+    const tSnap = await tx.get(trainingRef);
+    if (!tSnap.exists()) {
+      throw new Error('Pelatihan tidak ditemukan');
+    }
+    const trainingData = tSnap.data() as Training;
+
+    const existingSnaps = await Promise.all(
+      responsesToSave.map((r) => tx.get(doc(db, 'responses', r.id)))
+    );
+
+    const hasValidStats = Boolean(
+      trainingData.stats && trainingData.stats.version === STATS_VERSION
+    );
+
+    // 2. Enforce participant limit atomically using pre-aggregated stats
+    if (enforceLimit && trainingData.participantLimit && trainingData.participantLimit > 0 && hasValidStats && trainingData.stats) {
+      for (const r of responsesToSave) {
+        if (r.type === 'facilitator') {
+          const sKey = toSessionStatsKey(r.targetName || 'Umum', r.targetSubject || 'Umum');
+          const currentCount = trainingData.stats.facilitatorSessions[sKey]?.responseCount || 0;
+          if (currentCount >= trainingData.participantLimit) {
+            return {
+              success: false,
+              limitReachedTarget: { name: r.targetName || 'Umum', subject: r.targetSubject },
+            };
+          }
+        } else {
+          const currentCount = trainingData.stats.process.responseCount || 0;
+          if (currentCount >= trainingData.participantLimit) {
+            return {
+              success: false,
+              limitReachedTarget: { name: 'Penyelenggaraan' },
+            };
+          }
+        }
+      }
+    }
+
+    // 3. ALL WRITES
+    let workingStats: TrainingStats | undefined = hasValidStats && trainingData.stats
+      ? sanitizeData(trainingData.stats)
+      : undefined;
+
+    responsesToSave.forEach((resp, idx) => {
+      if (existingSnaps[idx].exists()) {
+        // Idempotent guard: already saved, do not double count!
+        return;
+      }
+      const cleanResp = sanitizeData(resp);
+      tx.set(doc(db, 'responses', resp.id), cleanResp);
+
+      if (workingStats) {
+        workingStats = applyResponseToStats(workingStats, trainingData, cleanResp);
+      }
+    });
+
+    if (workingStats) {
+      const cleanStats = sanitizeData(workingStats);
+      tx.update(trainingRef, { stats: cleanStats });
+      finalTraining = { ...trainingData, stats: cleanStats };
+    } else {
+      finalTraining = trainingData;
+    }
+
+    return { success: true };
+  });
+
+  if (!txResult.success) {
+    return txResult;
+  }
+
+  if (finalTraining) {
+    updateLocalTrainingCache(finalTraining);
+  }
+
+  return {
+    success: true,
+    updatedTraining: finalTraining,
+  };
+};
+
+// Check if participant limit is reached for a specific context
+export const checkParticipantLimitReached = async (
+  trainingId: string,
+  limitVal: number,
+  type: 'facilitator' | 'process',
+  targetName?: string,
+  targetSubject?: string
+): Promise<boolean> => {
+  try {
+    const coll = collection(db, 'responses');
+    let q;
+
+    if (type === 'facilitator') {
+      q = query(
+        coll,
+        where('trainingId', '==', trainingId),
+        where('type', '==', 'facilitator'),
+        where('targetName', '==', targetName),
+        where('targetSubject', '==', targetSubject)
+      );
+    } else {
+      q = query(
+        coll,
+        where('trainingId', '==', trainingId),
+        where('type', '==', 'process')
+      );
+    }
+
+    const snapshot = await getCountFromServer(q);
+    return snapshot.data().count >= limitVal;
+  } catch (error) {
+    console.error('Error checking participant limit:', error);
+    return false;
+  }
+};
+
+export const deleteFacilitatorResponses = async (
+  trainingId: string,
+  facilitatorName: string
+): Promise<void> => {
+  try {
+    const q = query(
+      collection(db, 'responses'),
+      where('trainingId', '==', trainingId),
+      where('type', '==', 'facilitator')
+    );
+
+    const snapshot = await getDocs(q);
+    if (!snapshot.empty) {
+      const targetLower = facilitatorName.trim().toLowerCase();
+      const toDelete = snapshot.docs.filter((d) => {
+        const data = d.data() as Response;
+        return data.targetName && data.targetName.trim().toLowerCase() === targetLower;
+      });
+
+      for (let i = 0; i < toDelete.length; i += 450) {
+        const batch = writeBatch(db);
+        toDelete.slice(i, i + 450).forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+    }
+
+    // Keep pre-aggregated stats consistent
+    await recalculateTrainingStats(trainingId);
+  } catch (error) {
+    console.error('Error deleting facilitator responses:', error);
+    throw error;
+  }
+};
+
+export const renameFacilitator = async (
+  trainingId: string,
+  oldName: string,
+  newName: string
+): Promise<void> => {
+  try {
+    const oldNameLower = oldName.trim().toLowerCase();
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+
+    if (!trainingSnap.exists()) throw new Error('Pelatihan tidak ditemukan');
+
+    const trainingData = trainingSnap.data() as Training;
+    const updatedFacilitators = trainingData.facilitators.map((f) =>
+      f.name.trim().toLowerCase() === oldNameLower ? { ...f, name: newName } : f
+    );
+
+    await updateDoc(trainingRef, { facilitators: sanitizeData(updatedFacilitators) });
+
+    const q = query(
+      collection(db, 'responses'),
+      where('trainingId', '==', trainingId),
+      where('type', '==', 'facilitator')
+    );
+    const snapshot = await getDocs(q);
+    const matchingDocs = snapshot.docs.filter((d) => {
+      const data = d.data() as Response;
+      return data.targetName && data.targetName.trim().toLowerCase() === oldNameLower;
+    });
+
+    for (let i = 0; i < matchingDocs.length; i += 450) {
+      const batch = writeBatch(db);
+      matchingDocs.slice(i, i + 450).forEach((d) => batch.update(d.ref, { targetName: newName }));
+      await batch.commit();
+    }
+
+    await recalculateTrainingStats(trainingId);
+  } catch (error) {
+    console.error('Error renaming facilitator:', error);
+    throw error;
+  }
+};
+
+export const toggleFacilitatorVisibility = async (
+  trainingId: string,
+  facilitatorName: string,
+  isHidden: boolean
+): Promise<void> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+
+    if (!trainingSnap.exists()) throw new Error('Pelatihan tidak ditemukan');
+
+    const trainingData = trainingSnap.data() as Training;
+    const targetLower = facilitatorName.trim().toLowerCase();
+
+    const updatedFacilitators = trainingData.facilitators.map((f) =>
+      f.name.trim().toLowerCase() === targetLower ? { ...f, isHidden } : f
+    );
+
+    const updatedTraining: Training = { ...trainingData, facilitators: updatedFacilitators };
+    if (updatedTraining.stats && updatedTraining.stats.version === STATS_VERSION) {
+      updatedTraining.stats.grandAverage = computeGrandAverageFromStats(
+        updatedTraining.stats,
+        updatedTraining
+      );
+      updatedTraining.stats.updatedAt = Date.now();
+    }
+
+    await setDoc(trainingRef, sanitizeData(updatedTraining));
+    updateLocalTrainingCache(updatedTraining);
+  } catch (error) {
+    console.error('Error toggling visibility:', error);
+    throw error;
+  }
+};
+
+export const hideFacilitatorQuestions = async (
+  trainingId: string,
+  facilitatorName: string,
+  subject: string,
+  questionIdsToHide: string[]
+): Promise<void> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+    if (!trainingSnap.exists()) throw new Error('Pelatihan tidak ditemukan');
+
+    const trainingData = trainingSnap.data() as Training;
+    const nameLower = facilitatorName.trim().toLowerCase();
+    const subjectLower = subject.trim().toLowerCase();
+
+    const updatedFacilitators = trainingData.facilitators.map((f) => {
+      if (
+        f.name.trim().toLowerCase() === nameLower &&
+        f.subject.trim().toLowerCase() === subjectLower
+      ) {
+        const currentHidden = f.hiddenQuestionIds || [];
+        const newHidden = Array.from(new Set([...currentHidden, ...questionIdsToHide]));
+        return { ...f, hiddenQuestionIds: newHidden };
+      }
+      return f;
+    });
+
+    const updatedTraining: Training = { ...trainingData, facilitators: updatedFacilitators };
+    if (updatedTraining.stats && updatedTraining.stats.version === STATS_VERSION) {
+      updatedTraining.stats.grandAverage = computeGrandAverageFromStats(
+        updatedTraining.stats,
+        updatedTraining
+      );
+      updatedTraining.stats.updatedAt = Date.now();
+    }
+
+    await setDoc(trainingRef, sanitizeData(updatedTraining));
+    updateLocalTrainingCache(updatedTraining);
+  } catch (error) {
+    console.error('Error hiding specific questions:', error);
+    throw error;
+  }
+};
+
+export const updateFacilitatorQuestionLabel = async (
+  trainingId: string,
+  facilitatorName: string,
+  subject: string,
+  questionId: string,
+  newLabel: string
+): Promise<void> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+    if (!trainingSnap.exists()) throw new Error('Pelatihan tidak ditemukan');
+
+    const trainingData = trainingSnap.data() as Training;
+    const nameLower = facilitatorName.trim().toLowerCase();
+    const subjectLower = subject.trim().toLowerCase();
+
+    const updatedFacilitators = trainingData.facilitators.map((f) => {
+      if (
+        f.name.trim().toLowerCase() === nameLower &&
+        f.subject.trim().toLowerCase() === subjectLower
+      ) {
+        const currentLabels = f.customLabels || {};
+        const newLabels = { ...currentLabels, [questionId]: newLabel };
+        return { ...f, customLabels: newLabels };
+      }
+      return f;
+    });
+
+    const updatedTraining: Training = { ...trainingData, facilitators: updatedFacilitators };
+    await setDoc(trainingRef, sanitizeData(updatedTraining));
+    updateLocalTrainingCache(updatedTraining);
+  } catch (error) {
+    console.error('Error updating question label:', error);
+    throw error;
+  }
+};
+
+export const updateFacilitatorSubject = async (
+  trainingId: string,
+  facilitatorName: string,
+  oldSubject: string,
+  newSubject: string
+): Promise<void> => {
+  try {
+    if (oldSubject === newSubject) return;
+    const nameLower = facilitatorName.trim().toLowerCase();
+    const subjectLower = oldSubject.trim().toLowerCase();
+
+    const trainingRef = doc(db, 'trainings', trainingId);
+    const trainingSnap = await getDoc(trainingRef);
+    if (!trainingSnap.exists()) throw new Error('Pelatihan tidak ditemukan');
+
+    const trainingData = trainingSnap.data() as Training;
+    const updatedFacilitators = trainingData.facilitators.map((f) =>
+      f.name.trim().toLowerCase() === nameLower && f.subject.trim().toLowerCase() === subjectLower
+        ? { ...f, subject: newSubject }
+        : f
+    );
+
+    await updateDoc(trainingRef, { facilitators: sanitizeData(updatedFacilitators) });
+
+    const q = query(
+      collection(db, 'responses'),
+      where('trainingId', '==', trainingId),
+      where('type', '==', 'facilitator')
+    );
+    const snapshot = await getDocs(q);
+    const matchingDocs = snapshot.docs.filter((d) => {
+      const data = d.data() as Response;
+      return (
+        data.targetName &&
+        data.targetName.trim().toLowerCase() === nameLower &&
+        data.targetSubject &&
+        data.targetSubject.trim().toLowerCase() === subjectLower
+      );
+    });
+
+    for (let i = 0; i < matchingDocs.length; i += 450) {
+      const batch = writeBatch(db);
+      matchingDocs
+        .slice(i, i + 450)
+        .forEach((d) => batch.update(d.ref, { targetSubject: newSubject }));
+      await batch.commit();
+    }
+
+    await recalculateTrainingStats(trainingId);
+  } catch (error) {
+    console.error('Error updating subject:', error);
+    throw error;
+  }
+};
+
+export const updateFacilitatorsOrder = async (
+  trainingId: string,
+  facilitators: Facilitator[]
+): Promise<void> => {
+  try {
+    const trainingRef = doc(db, 'trainings', trainingId);
+    await setDoc(trainingRef, { facilitators: sanitizeData(facilitators) }, { merge: true });
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.TRAINING_PREFIX + trainingId);
+      if (cachedStr) {
+        const cached = JSON.parse(cachedStr) as Training;
+        cached.facilitators = facilitators;
+        updateLocalTrainingCache(cached);
+      }
+    } catch (e) {}
+  } catch (error) {
+    console.error('Error updating facilitator order:', error);
+    throw error;
+  }
+};
+
+export const updateResponseMetadata = async (
+  trainingId: string,
+  oldName: string,
+  oldSubject: string,
+  newName: string,
+  newSubject: string
+): Promise<void> => {
+  try {
+    if (oldName === newName && oldSubject === newSubject) return;
+
+    const q = query(
+      collection(db, 'responses'),
+      where('trainingId', '==', trainingId),
+      where('type', '==', 'facilitator')
+    );
+
+    const snapshot = await getDocs(q);
+    if (snapshot.empty) return;
+
+    const oldNameLower = oldName.trim().toLowerCase();
+    const oldSubjectLower = oldSubject.trim().toLowerCase();
+
+    const matchingDocs = snapshot.docs.filter((d) => {
+      const data = d.data() as Response;
+      return (
+        data.targetName &&
+        data.targetName.trim().toLowerCase() === oldNameLower &&
+        data.targetSubject &&
+        data.targetSubject.trim().toLowerCase() === oldSubjectLower
+      );
+    });
+
+    for (let i = 0; i < matchingDocs.length; i += 450) {
+      const batch = writeBatch(db);
+      matchingDocs.slice(i, i + 450).forEach((d) => {
+        batch.update(d.ref, {
+          targetName: newName,
+          targetSubject: newSubject,
+        });
+      });
+      await batch.commit();
+    }
+
+    await recalculateTrainingStats(trainingId);
+  } catch (error) {
+    console.error('Error updating response metadata:', error);
+    throw error;
+  }
+};
+
+export const toggleResponseCommentVisibility = async (
+  responseId: string,
+  questionId: string,
+  isHidden: boolean
+): Promise<void> => {
+  try {
+    const responseRef = doc(db, 'responses', responseId);
+    const responseSnap = await getDoc(responseRef);
+    if (!responseSnap.exists()) return;
+
+    const data = responseSnap.data() as Response;
+    const currentHidden = data.hiddenAnswers || [];
+
+    let newHidden = currentHidden;
+    if (isHidden) {
+      if (!newHidden.includes(questionId)) newHidden = [...newHidden, questionId];
+    } else {
+      newHidden = newHidden.filter((id) => id !== questionId);
+    }
+
+    await setDoc(responseRef, { hiddenAnswers: newHidden }, { merge: true });
+  } catch (error) {
+    console.error('Error toggling comment visibility:', error);
+    throw error;
+  }
+};
+
+// --- GLOBAL QUESTIONS ---
+
+export const getGlobalQuestions = async (
+  options?: FetchOptions<GlobalQuestion[]>
+): Promise<GlobalQuestion[]> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: GlobalQuestion[] = [];
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.GLOBAL_QUESTIONS);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<GlobalQuestion[]> => {
+      const snapshot = await getDocs(collection(db, 'global_questions'));
+      const fresh = snapshot.docs.map((d) => d.data() as GlobalQuestion);
+      try {
+        localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
+    };
+
+    if (cached.length > 0 && !forceRefresh) {
+      fetchFresh().catch(() => {});
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.GLOBAL_QUESTIONS);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return [];
+  }
+};
+
+export const saveGlobalQuestion = async (question: GlobalQuestion): Promise<void> => {
+  const cleanQuestion = sanitizeData(question);
+  await setDoc(doc(db, 'global_questions', question.id), cleanQuestion);
+  try {
+    const gq = await getGlobalQuestions({ forceRefresh: true });
+    localStorage.setItem(CACHE_KEYS.GLOBAL_QUESTIONS, JSON.stringify(gq));
+  } catch (e) {}
+};
+
+export const deleteGlobalQuestion = async (id: string): Promise<void> => {
+  await deleteDoc(doc(db, 'global_questions', id));
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.GLOBAL_QUESTIONS);
+    if (cachedStr) {
+      const gq: GlobalQuestion[] = JSON.parse(cachedStr);
+      localStorage.setItem(
+        CACHE_KEYS.GLOBAL_QUESTIONS,
+        JSON.stringify(gq.filter((q) => q.id !== id))
+      );
+    }
+  } catch (e) {}
+};
+
+// --- THEMES ---
+
+export const getThemes = async (
+  options?: FetchOptions<TrainingTheme[]>
+): Promise<TrainingTheme[]> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: TrainingTheme[] = [];
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<TrainingTheme[]> => {
+      const snapshot = await getDocs(collection(db, 'themes'));
+      const fresh = snapshot.docs.map((d) => d.data() as TrainingTheme);
+      try {
+        localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
+    };
+
+    if (cached.length > 0 && !forceRefresh) {
+      fetchFresh().catch(() => {});
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return [];
+  }
+};
+
+export const saveTheme = async (theme: TrainingTheme): Promise<void> => {
+  const cleanTheme = sanitizeData(theme);
+  await setDoc(doc(db, 'themes', theme.id), cleanTheme);
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
+    const themes: TrainingTheme[] = cachedStr ? JSON.parse(cachedStr) : [];
+    const idx = themes.findIndex((t) => t.id === theme.id);
+    if (idx >= 0) themes[idx] = cleanTheme;
+    else themes.push(cleanTheme);
+    localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(themes));
+  } catch (e) {}
+};
+
+export const deleteTheme = async (id: string): Promise<void> => {
+  await deleteDoc(doc(db, 'themes', id));
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.THEMES);
+    if (cachedStr) {
+      const themes: TrainingTheme[] = JSON.parse(cachedStr);
+      localStorage.setItem(CACHE_KEYS.THEMES, JSON.stringify(themes.filter((t) => t.id !== id)));
+    }
+  } catch (e) {}
+};
+
+// --- CONTACTS ---
+
+export const getContacts = async (options?: FetchOptions<Contact[]>): Promise<Contact[]> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: Contact[] = [];
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<Contact[]> => {
+      const q = query(collection(db, 'contacts'), orderBy('name'));
+      const snapshot = await getDocs(q);
+      const fresh = snapshot.docs.map((d) => d.data() as Contact);
+      try {
+        localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
+    };
+
+    if (cached.length > 0 && !forceRefresh) {
+      fetchFresh().catch(() => {});
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return [];
+  }
+};
+
+export const saveContact = async (contact: Contact): Promise<void> => {
+  const cleanContact = sanitizeData(contact);
+  await setDoc(doc(db, 'contacts', contact.id), cleanContact);
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
+    const contacts: Contact[] = cachedStr ? JSON.parse(cachedStr) : [];
+    const idx = contacts.findIndex((c) => c.id === contact.id);
+    if (idx >= 0) contacts[idx] = cleanContact;
+    else contacts.push(cleanContact);
+    localStorage.setItem(CACHE_KEYS.CONTACTS, JSON.stringify(contacts));
+  } catch (e) {}
+};
+
+export const deleteContact = async (id: string): Promise<void> => {
+  await deleteDoc(doc(db, 'contacts', id));
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.CONTACTS);
+    if (cachedStr) {
+      const contacts: Contact[] = JSON.parse(cachedStr);
+      localStorage.setItem(
+        CACHE_KEYS.CONTACTS,
+        JSON.stringify(contacts.filter((c) => c.id !== id))
+      );
+    }
+  } catch (e) {}
+};
+
+// --- GUEST BOOK ---
+
+export const getGuestEntries = async (
+  options?: FetchOptions<GuestEntry[]>
+): Promise<GuestEntry[]> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  try {
+    let cached: GuestEntry[] = [];
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.GUEST_ENTRIES);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<GuestEntry[]> => {
+      const q = query(collection(db, 'guest_entries'), orderBy('timestamp', 'desc'), limit(200));
+      const snapshot = await getDocs(q);
+      const fresh = snapshot.docs.map((d) => d.data() as GuestEntry);
+      try {
+        localStorage.setItem(CACHE_KEYS.GUEST_ENTRIES, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
+    };
+
+    if (cached.length > 0 && !forceRefresh) {
+      fetchFresh().catch(() => {});
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.GUEST_ENTRIES);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return [];
+  }
+};
+
+export const saveGuestEntry = async (entry: GuestEntry): Promise<void> => {
+  const cleanEntry = sanitizeData(entry);
+  await setDoc(doc(db, 'guest_entries', entry.id), cleanEntry);
+  try {
+    const cachedStr = localStorage.getItem(CACHE_KEYS.GUEST_ENTRIES);
+    const entries: GuestEntry[] = cachedStr ? JSON.parse(cachedStr) : [];
+    entries.unshift(cleanEntry);
+    localStorage.setItem(CACHE_KEYS.GUEST_ENTRIES, JSON.stringify(entries));
+  } catch (e) {}
+};
+
+export const clearGuestEntries = async (): Promise<void> => {
+  const snapshot = await getDocs(collection(db, 'guest_entries'));
+  const docs = snapshot.docs;
+  for (let i = 0; i < docs.length; i += 450) {
+    const batch = writeBatch(db);
+    docs.slice(i, i + 450).forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+  localStorage.removeItem(CACHE_KEYS.GUEST_ENTRIES);
+};
+
+// --- SETTINGS ---
+
+export const getSettings = async (options?: FetchOptions<AppSettings>): Promise<AppSettings> => {
+  const { forceRefresh = false, onFreshData } = options || {};
+  const defaultAppSettings: AppSettings = {
+    waApiKey: 'EK2EfGtaTtnQxdwTnWW7',
+    waBaseUrl: 'https://api.fonnte.com/send',
+    waHeader: 'SIMEP - Laporan Evaluasi Otomatis --- UPT LATKESMAS MURNAJATI',
+    waFooter:
+      'Terima kasih telah memberikan yang terbaik !\nSIMEP (Sistem Informasi Monitoring dan Evaluasi Pelatihan).',
+    defaultTrainingDescription:
+      'Silakan isi evaluasi ini dengan objektif demi peningkatan kualitas pelatihan kami.',
+    isGuestBookOpen: false,
+    adminPassword: '12345',
+    superAdminPassword: 'supersimep',
+    deletePassword: 'adm123',
+    signatureTitle: 'Kepala Seksi Penyelenggaraan Pelatihan',
+    signatureName: 'MUNCUL WIYANA, S.Kep., Ns., M.Kep.',
+    signatureNIP: '19710124 199703 1 004',
+  };
+
+  const applyDefaults = (data: AppSettings): AppSettings => {
+    const result = { ...data };
+    if (!result.waApiKey) result.waApiKey = defaultAppSettings.waApiKey;
+    if (!result.waHeader || result.waHeader === 'SIMEP Report') {
+      result.waHeader = defaultAppSettings.waHeader;
+    }
+    if (!result.waFooter || result.waFooter === 'Terima Kasih') {
+      result.waFooter = defaultAppSettings.waFooter;
+    }
+    if (
+      !result.defaultTrainingDescription ||
+      result.defaultTrainingDescription === 'Silakan isi evaluasi.'
+    ) {
+      result.defaultTrainingDescription = defaultAppSettings.defaultTrainingDescription;
+    }
+    return result;
+  };
+
+  try {
+    let cached: AppSettings | undefined = undefined;
+    if (!forceRefresh) {
+      try {
+        const cachedStr = localStorage.getItem(CACHE_KEYS.SETTINGS);
+        if (cachedStr) cached = JSON.parse(cachedStr);
+      } catch (e) {}
+    }
+
+    const fetchFresh = async (): Promise<AppSettings> => {
+      const docRef = doc(db, 'settings', 'global');
+      const docSnap = await getDoc(docRef);
+      const fresh = docSnap.exists()
+        ? applyDefaults(docSnap.data() as AppSettings)
+        : defaultAppSettings;
+      try {
+        localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(fresh));
+      } catch (e) {}
+      if (onFreshData) onFreshData(fresh);
+      return fresh;
+    };
+
+    if (cached && !forceRefresh) {
+      fetchFresh().catch(() => {});
+      return cached;
+    }
+
+    return await fetchFresh();
+  } catch (error) {
+    try {
+      const cachedStr = localStorage.getItem(CACHE_KEYS.SETTINGS);
+      if (cachedStr) return JSON.parse(cachedStr);
+    } catch (e) {}
+    return defaultAppSettings;
+  }
 };
 
 export const saveSettings = async (settings: AppSettings): Promise<void> => {
-    const cleanSettings = sanitizeData(settings);
-    await setDoc(doc(db, 'settings', 'global'), cleanSettings);
-    localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(cleanSettings));
+  const cleanSettings = sanitizeData(settings);
+  await setDoc(doc(db, 'settings', 'global'), cleanSettings);
+  localStorage.setItem(CACHE_KEYS.SETTINGS, JSON.stringify(cleanSettings));
 };
 
 // --- DANGEROUS: RESET ALL ---
 export const resetApplicationData = async (): Promise<void> => {
-    const collections = ['trainings', 'responses', 'contacts', 'themes', 'guest_entries'];
-    
-    for (const colName of collections) {
-        const snapshot = await getDocs(collection(db, colName));
-        const batch = writeBatch(db);
-        snapshot.docs.forEach((doc) => {
-            batch.delete(doc.ref);
-        });
-        await batch.commit();
+  const collections = ['trainings', 'responses', 'contacts', 'themes', 'guest_entries'];
+
+  for (const colName of collections) {
+    const snapshot = await getDocs(collection(db, colName));
+    const docs = snapshot.docs;
+    for (let i = 0; i < docs.length; i += 450) {
+      const batch = writeBatch(db);
+      docs.slice(i, i + 450).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
     }
-    localStorage.removeItem(RESPONDENT_HISTORY_KEY);
-    Object.values(CACHE_KEYS).forEach(key => localStorage.removeItem(key));
+  }
+  localStorage.removeItem(RESPONDENT_HISTORY_KEY);
+  Object.values(CACHE_KEYS).forEach((key) => {
+    if (key.endsWith('_')) {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(key)) localStorage.removeItem(k);
+      }
+    } else {
+      localStorage.removeItem(key);
+    }
+  });
 };
 
 // --- RESPONDENT HISTORY ---
 
 export const getRespondentHistory = (trainingId: string): string[] => {
-    try {
-        const histStr = localStorage.getItem(RESPONDENT_HISTORY_KEY);
-        if (!histStr) return [];
-        const hist = JSON.parse(histStr);
-        return hist[trainingId] || [];
-    } catch (e) {
-        return [];
-    }
+  try {
+    const histStr = localStorage.getItem(RESPONDENT_HISTORY_KEY);
+    if (!histStr) return [];
+    const hist = JSON.parse(histStr);
+    return hist[trainingId] || [];
+  } catch (e) {
+    return [];
+  }
 };
 
 export const saveRespondentHistory = (trainingId: string, facilitatorId: string): void => {
-    try {
-        const histStr = localStorage.getItem(RESPONDENT_HISTORY_KEY);
-        let hist = histStr ? JSON.parse(histStr) : {};
-        
-        if (!hist[trainingId]) {
-            hist[trainingId] = [];
-        }
-        
-        if (!hist[trainingId].includes(facilitatorId)) {
-            hist[trainingId].push(facilitatorId);
-            localStorage.setItem(RESPONDENT_HISTORY_KEY, JSON.stringify(hist));
-        }
-    } catch (e) {
-        console.error("Failed to save history locally", e);
+  try {
+    const histStr = localStorage.getItem(RESPONDENT_HISTORY_KEY);
+    const hist = histStr ? JSON.parse(histStr) : {};
+
+    if (!hist[trainingId]) {
+      hist[trainingId] = [];
     }
+
+    if (!hist[trainingId].includes(facilitatorId)) {
+      hist[trainingId].push(facilitatorId);
+      localStorage.setItem(RESPONDENT_HISTORY_KEY, JSON.stringify(hist));
+    }
+  } catch (e) {
+    console.error('Failed to save history locally', e);
+  }
 };
 
 // --- EXPORT/IMPORT (JSON Backup) ---
 export const exportAllData = async (): Promise<string> => {
-    const [trainings, responses, globalQuestions, contacts, themes, guestEntries, settings] = await Promise.all([
-        getTrainings(),
-        getDocs(collection(db, 'responses')).then(s => s.docs.map(d => d.data())),
-        getGlobalQuestions(),
-        getContacts(),
-        getThemes(),
-        getGuestEntries(),
-        getSettings()
+  const [trainings, responses, globalQuestions, contacts, themes, guestEntries, settings] =
+    await Promise.all([
+      getTrainings({ forceRefresh: true }),
+      getDocs(collection(db, 'responses')).then((s) => s.docs.map((d) => d.data())),
+      getGlobalQuestions({ forceRefresh: true }),
+      getContacts({ forceRefresh: true }),
+      getThemes({ forceRefresh: true }),
+      getGuestEntries({ forceRefresh: true }),
+      getSettings({ forceRefresh: true }),
     ]);
 
-    const data = {
-        trainings,
-        responses,
-        globalQuestions,
-        contacts,
-        themes,
-        guestEntries,
-        settings,
-        exportedAt: new Date().toISOString(),
-        version: '4.0-firebase'
-    };
-    return JSON.stringify(data, null, 2);
+  const data = {
+    trainings,
+    responses,
+    globalQuestions,
+    contacts,
+    themes,
+    guestEntries,
+    settings,
+    exportedAt: new Date().toISOString(),
+    version: '4.0-firebase',
+  };
+  return JSON.stringify(data, null, 2);
 };
 
 export const importAllData = async (jsonString: string): Promise<boolean> => {
-    try {
-        const data = JSON.parse(jsonString);
-        if (!data.trainings) throw new Error('Format data tidak valid');
-        
-        const batchSize = 500;
-        let batch = writeBatch(db);
-        let count = 0;
+  try {
+    const data = JSON.parse(jsonString);
+    if (!data.trainings) throw new Error('Format data tidak valid');
 
-        const commitBatch = async () => {
-            await batch.commit();
-            batch = writeBatch(db);
-            count = 0;
-        };
+    const batchSize = 450;
+    let batch = writeBatch(db);
+    let count = 0;
 
-        const addToBatch = async (col: string, item: any) => {
-            const cleanItem = sanitizeData(item);
-            batch.set(doc(db, col, item.id), cleanItem);
-            count++;
-            if (count >= batchSize) await commitBatch();
-        };
+    const commitBatch = async () => {
+      await batch.commit();
+      batch = writeBatch(db);
+      count = 0;
+    };
 
-        if(data.trainings) for(const i of data.trainings) await addToBatch('trainings', i);
-        if(data.responses) for(const i of data.responses) await addToBatch('responses', i);
-        if(data.globalQuestions) for(const i of data.globalQuestions) await addToBatch('global_questions', i);
-        if(data.contacts) for(const i of data.contacts) await addToBatch('contacts', i);
-        if(data.themes) for(const i of data.themes) await addToBatch('themes', i);
-        if(data.guestEntries) for(const i of data.guestEntries) await addToBatch('guest_entries', i);
-        if(data.settings) batch.set(doc(db, 'settings', 'global'), sanitizeData(data.settings));
+    const addToBatch = async (col: string, item: { id: string }) => {
+      const cleanItem = sanitizeData(item);
+      batch.set(doc(db, col, item.id), cleanItem);
+      count++;
+      if (count >= batchSize) await commitBatch();
+    };
 
-        if (count > 0) await commitBatch();
-        
-        // Clear caches so fresh data is loaded
-        Object.values(CACHE_KEYS).forEach(key => localStorage.removeItem(key));
+    if (data.trainings) for (const i of data.trainings) await addToBatch('trainings', i);
+    if (data.responses) for (const i of data.responses) await addToBatch('responses', i);
+    if (data.globalQuestions)
+      for (const i of data.globalQuestions) await addToBatch('global_questions', i);
+    if (data.contacts) for (const i of data.contacts) await addToBatch('contacts', i);
+    if (data.themes) for (const i of data.themes) await addToBatch('themes', i);
+    if (data.guestEntries) for (const i of data.guestEntries) await addToBatch('guest_entries', i);
+    if (data.settings) batch.set(doc(db, 'settings', 'global'), sanitizeData(data.settings));
 
-        return true;
-    } catch (error) {
-        console.error('Import failed:', error);
-        return false;
-    }
+    if (count > 0) await commitBatch();
+
+    Object.values(CACHE_KEYS).forEach((key) => localStorage.removeItem(key));
+
+    return true;
+  } catch (error) {
+    console.error('Import failed:', error);
+    return false;
+  }
 };

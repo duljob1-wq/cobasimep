@@ -42,6 +42,48 @@ export interface Facilitator {
   customLabels?: Record<string, string>; // Override question labels for this session { qId: "New Label" }
 }
 
+export interface ProcessDistributionCount {
+  k: number;
+  s: number;
+  b: number;
+  sb: number;
+  total: number;
+}
+
+export interface FacilitatorSessionStats {
+  name: string;
+  subject: string;
+  responseCount: number;
+  questionSums: Record<string, number>;
+  questionCounts: Record<string, number>;
+  starSum: number;
+  starCount: number;
+  sliderSum: number;
+  sliderCount: number;
+  overallAverage: number;
+}
+
+export interface ProcessStats {
+  responseCount: number;
+  questionSums: Record<string, number>;
+  questionCounts: Record<string, number>;
+  distributions: Record<string, ProcessDistributionCount>;
+  starSum: number;
+  starCount: number;
+  sliderSum: number;
+  sliderCount: number;
+}
+
+export interface TrainingStats {
+  version: number;
+  updatedAt: number;
+  totalResponses: number;
+  grandAverage: number;
+  answeredQuestionIds: string[];
+  facilitatorSessions: Record<string, FacilitatorSessionStats>;
+  process: ProcessStats;
+}
+
 export interface Training {
   id: string;
   accessCode: string; 
@@ -70,6 +112,9 @@ export interface Training {
   processTargets?: number[]; // Multi-targets for process
   processTarget?: number; // Deprecated (Single target)
   processReported?: boolean; // Deprecated (Single flag)
+
+  // Pre-aggregated Statistics
+  stats?: TrainingStats;
 }
 
 export interface Response {

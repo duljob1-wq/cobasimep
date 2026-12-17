@@ -1,17 +1,18 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { getTrainings, getResponses } from '../services/storageService';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { getTrainings } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
 import { Training } from '../types';
 import { Link, useNavigate } from 'react-router-dom';
-import { LogOut, FileText, ChevronDown, Printer, FileIcon, FileSpreadsheet, Calendar, BookOpen, Search, LayoutDashboard, Users, RotateCcw, Eye, Archive, Clock, CheckCircle } from 'lucide-react';
+import { LogOut, FileText, ChevronDown, Printer, FileIcon, FileSpreadsheet, Calendar, BookOpen, Search, LayoutDashboard, Users, RotateCcw, Eye, Archive, Clock, CheckCircle, RefreshCw } from 'lucide-react';
 
 export const GuestDashboard: React.FC = () => {
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState<'management' | 'reports'>('management');
   
   const [trainings, setTrainings] = useState<Training[]>([]);
-  const [responseCounts, setResponseCounts] = useState<Record<string, number>>({});
   const [search, setSearch] = useState('');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [exportingId, setExportingId] = useState<string | null>(null);
   
   // Filters
   const [filterDateStart, setFilterDateStart] = useState('');
@@ -23,6 +24,19 @@ export const GuestDashboard: React.FC = () => {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const [guestInfo, setGuestInfo] = useState({ name: '', inst: '' });
 
+  const loadData = useCallback(async (forceRefresh = false) => {
+    setIsRefreshing(true);
+    try {
+      const fetchedTrainings = await getTrainings({
+        forceRefresh,
+        onFreshData: (fresh) => setTrainings(fresh),
+      });
+      setTrainings(fetchedTrainings);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (sessionStorage.getItem('isGuest') !== 'true') {
         navigate('/guest');
@@ -33,18 +47,7 @@ export const GuestDashboard: React.FC = () => {
         inst: sessionStorage.getItem('guestInst') || '-'
     });
     
-    const init = async () => {
-        const fetchedTrainings = await getTrainings();
-        setTrainings(fetchedTrainings);
-
-        const counts: Record<string, number> = {};
-        await Promise.all(fetchedTrainings.map(async (t) => {
-            const res = await getResponses(t.id);
-            counts[t.id] = res.length;
-        }));
-        setResponseCounts(counts);
-    };
-    init();
+    loadData(false);
 
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
@@ -53,7 +56,7 @@ export const GuestDashboard: React.FC = () => {
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [navigate]);
+  }, [navigate, loadData]);
 
   const handleLogout = () => {
     sessionStorage.removeItem('isGuest');
@@ -63,6 +66,7 @@ export const GuestDashboard: React.FC = () => {
   };
 
   const handlePrint = async (type: 'pdf'|'excel'|'word', t: Training, mode: 'all'|'facilitator'|'organizer' = 'all') => {
+      setExportingId(t.id);
       try {
           if (type === 'pdf') await exportToPDF(t, mode);
           if (type === 'excel') await exportToExcel(t);
@@ -71,6 +75,8 @@ export const GuestDashboard: React.FC = () => {
       } catch (error) {
           console.error("Print error:", error);
           alert(`Gagal mencetak dokumen ${type.toUpperCase()}. Pastikan data tersedia.`);
+      } finally {
+          setExportingId(null);
       }
   };
 
@@ -143,6 +149,14 @@ export const GuestDashboard: React.FC = () => {
                 <h2 className="text-2xl font-bold text-slate-800">{activeTab === 'management' ? 'Manajemen Pelatihan' : 'Laporan Evaluasi'}</h2>
                 <p className="text-slate-500 text-sm">{activeTab === 'management' ? 'Daftar pelatihan aktif (Mode Lihat).' : 'Akses dan cetak laporan hasil evaluasi.'}</p>
             </div>
+            <button
+              onClick={() => loadData(true)}
+              disabled={isRefreshing}
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 transition shadow-sm disabled:opacity-60"
+            >
+              <RefreshCw size={15} className={isRefreshing ? 'animate-spin text-emerald-600' : ''} />
+              {isRefreshing ? 'Memuat...' : 'Refresh Data'}
+            </button>
          </div>
 
          {/* Shared Filter Bar */}
@@ -266,12 +280,18 @@ export const GuestDashboard: React.FC = () => {
                                                 )}
                                             </div>
                                         </td>
-                                        <td className="px-6 py-4"><span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold">{responseCounts[t.id] || 0} Respon</span></td>
+                                        <td className="px-6 py-4">
+                                            {t.stats ? (
+                                                <span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold">{t.stats.totalResponses} Respon</span>
+                                            ) : (
+                                                <span className="bg-amber-50 text-amber-700 px-3 py-1 rounded-lg text-xs font-bold border border-amber-200" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">Perlu Sinkron</span>
+                                            )}
+                                        </td>
                                         <td className="px-6 py-4 text-right">
                                             <div className="flex items-center justify-end gap-3">
                                                 <Link to={`/admin/results/${t.id}`} className="text-emerald-600 font-bold hover:underline text-xs md:text-sm">Buka Hasil</Link>
                                                 <div className="relative" ref={exportDropdownId === t.id ? dropdownRef : null}>
-                                                    <button onClick={() => setExportDropdownId(exportDropdownId === t.id ? null : t.id)} className="flex items-center gap-2 px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold hover:bg-slate-200 transition"><Printer size={16}/> Cetak <ChevronDown size={14} /></button>
+                                                    <button onClick={() => setExportDropdownId(exportDropdownId === t.id ? null : t.id)} disabled={exportingId === t.id} className="flex items-center gap-2 px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold hover:bg-slate-200 transition disabled:opacity-60">{exportingId === t.id ? <RefreshCw size={15} className="animate-spin"/> : <Printer size={16}/>} {exportingId === t.id ? 'Menyiapkan...' : 'Cetak'} <ChevronDown size={14} /></button>
                                                     {exportDropdownId === t.id && (
                                                         <div className="absolute right-0 top-full mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-xl z-[60] overflow-hidden text-left animate-in fade-in zoom-in-95">
                                                             <div className="px-4 py-2 bg-slate-50 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">Cetak Laporan PDF</div>

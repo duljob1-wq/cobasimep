@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
-import { Facilitator, Question, Training, Contact, TrainingTheme } from '../types';
-import { saveTraining, getTrainingById, getGlobalQuestions, getContacts, saveContact, getSettings, getTrainings, getThemes, updateResponseMetadata } from '../services/storageService';
+import { Facilitator, Question, Training, Contact, TrainingTheme, TrainingStats } from '../types';
+import { saveTraining, getTrainingById, getGlobalQuestions, getContacts, saveContact, getSettings, getTrainings, getThemes, updateResponseMetadata, createEmptyTrainingStats } from '../services/storageService';
 import { QuestionBuilder } from '../components/QuestionBuilder';
 import { ArrowLeft, Save, Plus, X, Calendar, UserPlus, Settings, CheckCircle, Lock, Unlock, MessageSquare, Trash2, FileText, Edit2, Phone, ChevronDown, Check, FolderOpen, Clock, Hash, UserCheck, MapPin, Monitor, User, PenTool, RefreshCw, AlertCircle } from 'lucide-react';
 
@@ -48,6 +48,7 @@ export const CreateTraining: React.FC = () => {
   const [currentAccessCode, setCurrentAccessCode] = useState<string>('');
   const [createdAt, setCreatedAt] = useState<number>(Date.now());
   const [currentReportedTargets, setCurrentReportedTargets] = useState<Record<string, boolean>>({});
+  const [existingStats, setExistingStats] = useState<TrainingStats | undefined>(undefined);
   const [isSaving, setIsSaving] = useState(false);
   
   // Config State
@@ -157,7 +158,7 @@ export const CreateTraining: React.FC = () => {
         setAvailableThemes(await getThemes());
         
         if (trainingId) {
-          const data = await getTrainingById(trainingId);
+          const data = await getTrainingById(trainingId, { forceRefresh: true });
           if (data) {
             setTitle(data.title);
             setDescription(data.description || ''); 
@@ -191,6 +192,7 @@ export const CreateTraining: React.FC = () => {
             setCurrentAccessCode(data.accessCode);
             setCreatedAt(data.createdAt);
             setCurrentReportedTargets(data.reportedTargets || {});
+            setExistingStats(data.stats);
             setStep(1); 
           }
         } else {
@@ -453,6 +455,11 @@ export const CreateTraining: React.FC = () => {
     }
     // --- END NEW LOGIC ---
 
+    // Fetch latest training doc on edit so concurrent stats / reportedTargets are never overwritten
+    const latestTraining = trainingId
+      ? await getTrainingById(currentId, { forceRefresh: true })
+      : undefined;
+
     let pOrganizer: Contact | undefined = undefined;
     if (processOrganizerName) pOrganizer = { id: uuidv4(), name: processOrganizerName, whatsapp: processOrganizerWa };
 
@@ -460,10 +467,12 @@ export const CreateTraining: React.FC = () => {
       id: currentId || uuidv4(),
       accessCode: currentAccessCode || Math.random().toString(36).substring(2, 7).toUpperCase(),
       title, description, startDate, endDate, processEvaluationDate: processDate || endDate, 
-      facilitators, facilitatorQuestions, processQuestions, createdAt: createdAt, targets: targets, reportedTargets: currentReportedTargets,
+      facilitators, facilitatorQuestions, processQuestions, createdAt: createdAt, targets: targets,
+      reportedTargets: latestTraining?.reportedTargets || currentReportedTargets,
       processOrganizer: pOrganizer, processTargets: processTargets, learningMethod: useMethod ? learningMethod : undefined,
       location: useLocation ? location : undefined, participantLimit: participantLimit ? parseInt(participantLimit) : undefined,
-      allowManualInput: allowManualInput 
+      allowManualInput: allowManualInput,
+      stats: trainingId ? (latestTraining?.stats || existingStats) : createEmptyTrainingStats()
     };
 
     await saveTraining(newTraining);
