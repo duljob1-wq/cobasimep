@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { getTrainings, getResponseCount, STATS_VERSION } from '../services/storageService';
+import { getTrainings, getResponseCount, recalculateTrainingStats, STATS_VERSION } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
 import { Training } from '../types';
 import { Link, useNavigate } from 'react-router-dom';
@@ -11,6 +11,8 @@ export const GuestDashboard: React.FC = () => {
   
   const [trainings, setTrainings] = useState<Training[]>([]);
   const [legacyCounts, setLegacyCounts] = useState<Record<string, number>>({});
+  const [syncingIds, setSyncingIds] = useState<Set<string>>(new Set());
+  const autoSyncedRef = useRef<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
@@ -40,14 +42,62 @@ export const GuestDashboard: React.FC = () => {
     });
   }, []);
 
+  const autoSyncVisibleTrainings = useCallback(async (list: Training[]) => {
+    const unsynced = [...list]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .filter(
+        (t) =>
+          (!t.stats || t.stats.version !== STATS_VERSION) &&
+          !autoSyncedRef.current.has(t.id)
+      );
+
+    if (unsynced.length === 0) return;
+
+    unsynced.forEach((t) => autoSyncedRef.current.add(t.id));
+
+    for (let i = 0; i < unsynced.length; i += 2) {
+      const batch = unsynced.slice(i, i + 2);
+      setSyncingIds((prev) => {
+        const next = new Set(prev);
+        batch.forEach((t) => next.add(t.id));
+        return next;
+      });
+
+      await Promise.all(
+        batch.map(async (t) => {
+          try {
+            const updated = await recalculateTrainingStats(t.id);
+            if (updated) {
+              setTrainings((prev) =>
+                prev.map((item) => (item.id === updated.id ? updated : item))
+              );
+            }
+          } catch (err) {
+            console.error(`Auto-sync stats failed for training ${t.id}:`, err);
+          } finally {
+            setSyncingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(t.id);
+              return next;
+            });
+          }
+        })
+      );
+    }
+  }, []);
+
   const loadData = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
+      if (forceRefresh) {
+        autoSyncedRef.current.clear();
+      }
       const fetchedTrainings = await getTrainings({
         forceRefresh,
         onFreshData: (fresh) => {
           setTrainings(fresh);
           syncLegacyCounts(fresh);
+          autoSyncVisibleTrainings(fresh);
         },
       });
       setTrainings(fetchedTrainings);
@@ -55,7 +105,7 @@ export const GuestDashboard: React.FC = () => {
     } finally {
       setIsRefreshing(false);
     }
-  }, [syncLegacyCounts]);
+  }, [syncLegacyCounts, autoSyncVisibleTrainings]);
 
   useEffect(() => {
     if (sessionStorage.getItem('isGuest') !== 'true') {
@@ -308,8 +358,8 @@ export const GuestDashboard: React.FC = () => {
                                                     <span className="bg-emerald-50 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">
                                                         {legacyCounts[t.id] !== undefined ? `${legacyCounts[t.id]} Respon` : '... Respon'}
                                                     </span>
-                                                    <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">
-                                                        Perlu Sinkron
+                                                    <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight flex items-center gap-1" title="Ringkasan statistik sedang/perlu disinkronkan dari data respon">
+                                                        {syncingIds.has(t.id) ? 'Menyinkronkan...' : 'Perlu Sinkron'}
                                                     </span>
                                                 </div>
                                             )}

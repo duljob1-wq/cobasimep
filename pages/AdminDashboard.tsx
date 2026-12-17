@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { getTrainings, deleteTraining, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries, createEmptyTrainingStats, getResponseCount, STATS_VERSION } from '../services/storageService';
+import { getTrainings, deleteTraining, getGlobalQuestions, saveGlobalQuestion, deleteGlobalQuestion, getContacts, saveContact, deleteContact, getSettings, saveSettings, resetApplicationData, saveTraining, exportAllData, importAllData, getThemes, saveTheme, deleteTheme, getGuestEntries, clearGuestEntries, createEmptyTrainingStats, getResponseCount, recalculateTrainingStats, STATS_VERSION } from '../services/storageService';
 import { exportToPDF, exportToExcel, exportToWord } from '../services/exportService';
 import { Training, GlobalQuestion, QuestionType, Contact, AppSettings, TrainingTheme, GuestEntry } from '../types';
 import { Plus, Trash2, Eye, Share2, LogOut, X, Check, Users, Calendar, Database, Pencil, LayoutDashboard, FileText, Settings, Search, Contact as ContactIcon, Phone, RotateCcw, Download, FileSpreadsheet, File as FileIcon, Printer, ChevronDown, MessageSquare, Upload, AlertCircle, Copy as CopyIcon, Smartphone, List, Save, Layout, CheckCircle, BookOpen, Lock, Unlock, Shield, Key, PenTool, Briefcase, MapPin, Building2, User, Clock, Archive, UserPlus, RefreshCw } from 'lucide-react';
@@ -27,6 +27,8 @@ export const AdminDashboard: React.FC = () => {
   // Management State
   const [trainings, setTrainings] = useState<Training[]>([]);
   const [legacyCounts, setLegacyCounts] = useState<Record<string, number>>({});
+  const [syncingIds, setSyncingIds] = useState<Set<string>>(new Set());
+  const autoSyncedRef = useRef<Set<string>>(new Set());
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [mgmtSearch, setMgmtSearch] = useState('');
@@ -126,12 +128,62 @@ export const AdminDashboard: React.FC = () => {
     });
   }, []);
 
+  const autoSyncVisibleTrainings = useCallback(async (list: Training[]) => {
+    const unsynced = [...list]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .filter(
+        (t) =>
+          (!t.stats || t.stats.version !== STATS_VERSION) &&
+          !autoSyncedRef.current.has(t.id)
+      );
+
+    if (unsynced.length === 0) return;
+
+    unsynced.forEach((t) => autoSyncedRef.current.add(t.id));
+
+    // Process in small batches of 2 so UI stays responsive and Firestore load is smooth
+    for (let i = 0; i < unsynced.length; i += 2) {
+      const batch = unsynced.slice(i, i + 2);
+      setSyncingIds((prev) => {
+        const next = new Set(prev);
+        batch.forEach((t) => next.add(t.id));
+        return next;
+      });
+
+      await Promise.all(
+        batch.map(async (t) => {
+          try {
+            const updated = await recalculateTrainingStats(t.id);
+            if (updated) {
+              setTrainings((prev) =>
+                prev.map((item) => (item.id === updated.id ? updated : item))
+              );
+            }
+          } catch (err) {
+            console.error(`Auto-sync stats failed for training ${t.id}:`, err);
+          } finally {
+            setSyncingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(t.id);
+              return next;
+            });
+          }
+        })
+      );
+    }
+  }, []);
+
   const refreshData = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
-      const handleTrainingsUpdate = (fresh: Training[]) => {
+      if (forceRefresh) {
+        autoSyncedRef.current.clear();
+      }
+
+      const handleFreshTrainings = (fresh: Training[]) => {
         setTrainings(fresh);
         syncLegacyCounts(fresh);
+        autoSyncVisibleTrainings(fresh);
       };
 
       const [
@@ -142,7 +194,7 @@ export const AdminDashboard: React.FC = () => {
         fetchedSettings,
         fetchedGuestEntries,
       ] = await Promise.all([
-        getTrainings({ forceRefresh, onFreshData: handleTrainingsUpdate }),
+        getTrainings({ forceRefresh, onFreshData: handleFreshTrainings }),
         getGlobalQuestions({ forceRefresh, onFreshData: setGlobalQuestions }),
         getThemes({ forceRefresh, onFreshData: setThemes }),
         getContacts({ forceRefresh, onFreshData: setContacts }),
@@ -160,7 +212,7 @@ export const AdminDashboard: React.FC = () => {
     } finally {
       setIsRefreshing(false);
     }
-  }, [applySettingsState, syncLegacyCounts]);
+  }, [applySettingsState, syncLegacyCounts, autoSyncVisibleTrainings]);
 
   useEffect(() => {
     // Check role
@@ -806,8 +858,8 @@ export const AdminDashboard: React.FC = () => {
                                                 <span className="bg-indigo-50 text-indigo-700 px-3 py-1 rounded-lg text-xs font-bold inline-block">
                                                     {legacyCounts[t.id] !== undefined ? `${legacyCounts[t.id]} Respon` : '... Respon'}
                                                 </span>
-                                                <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight" title="Buka hasil untuk menyinkronkan ringkasan statistik data lama">
-                                                    Perlu Sinkron
+                                                <span className="text-[10px] font-semibold text-amber-600 pl-1 leading-tight flex items-center gap-1" title="Ringkasan statistik sedang/perlu disinkronkan dari data respon">
+                                                    {syncingIds.has(t.id) ? 'Menyinkronkan...' : 'Perlu Sinkron'}
                                                 </span>
                                             </div>
                                         )}
