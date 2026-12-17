@@ -380,6 +380,15 @@ export const RespondentView: React.FC = () => {
 
     setIsSubmitting(true);
     try {
+      const previousCounts: Record<string, number> = {};
+      if (activeTab === 'facilitator') {
+        targetsToSave.forEach((target) => {
+          previousCounts[target.id] = getFacilitatorResponseCount(target.name, target.subject);
+        });
+      } else {
+        previousCounts['process'] = getProcessResponseCount();
+      }
+
       const now = Date.now();
       const responsesToSave: Response[] = targetsToSave.map((target) => ({
         id: uuidv4(),
@@ -391,7 +400,7 @@ export const RespondentView: React.FC = () => {
         timestamp: now,
       }));
 
-      // Atomic transaction: check quota + save all responses + update TrainingStats
+      // Atomic batch: check quota + save all responses + update TrainingStats
       const result = await submitResponsesWithStats(training.id, responsesToSave, {
         enforceLimit: !isAdminMode,
       });
@@ -415,15 +424,31 @@ export const RespondentView: React.FC = () => {
       }
 
       // Automation Logic (Per Individual) & Local History
+      const autoReportPromises: Promise<unknown>[] = [];
       for (const target of targetsToSave) {
         if (activeTab === 'facilitator' && facilitatorMode === 'select') {
-          checkAndSendAutoReport(training.id, target.id, target.name, 'facilitator').catch(
-            console.error
+          autoReportPromises.push(
+            checkAndSendAutoReport(training.id, target.id, target.name, 'facilitator', {
+              trainingSnapshot: result.updatedTraining,
+              previousCount: previousCounts[target.id],
+            }).catch((err) => console.error('AutoWA facilitator error:', err))
           );
           saveRespondentHistory(training.id, target.id);
         } else if (activeTab === 'process') {
-          checkAndSendAutoReport(training.id, '', '', 'process').catch(console.error);
+          autoReportPromises.push(
+            checkAndSendAutoReport(training.id, '', '', 'process', {
+              trainingSnapshot: result.updatedTraining,
+              previousCount: previousCounts['process'],
+            }).catch((err) => console.error('AutoWA process error:', err))
+          );
         }
+      }
+
+      if (autoReportPromises.length > 0) {
+        await Promise.race([
+          Promise.allSettled(autoReportPromises),
+          new Promise((resolve) => setTimeout(resolve, 4000)),
+        ]);
       }
 
       setSubmitted(true);

@@ -7,7 +7,7 @@ import {
   toSessionStatsKey,
   STATS_VERSION,
 } from './storageService';
-import { AppSettings, Question, Response, QuestionType } from '../types';
+import { AppSettings, Question, Response, QuestionType, Training } from '../types';
 
 // Helper untuk format tanggal Indonesia
 const formatDateID = (dateStr: string): string => {
@@ -36,13 +36,14 @@ const getScoreLabel = (val: number, type: 'star' | 'slider'): string => {
   }
 };
 
-// HELPER: Format number for WhatsApp API (Convert 08... to 628...)
-const formatToWAGateway = (phone: string): string => {
-  const p = phone.trim().replace(/[\s-]/g, '');
-  if (p.startsWith('0')) {
-    return '62' + p.substring(1);
+// HELPER: Format number for WhatsApp API (Strip non-digits, convert 08... to 628...)
+export const formatToWAGateway = (phone: string): string => {
+  const digits = phone.trim().replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0')) {
+    return '62' + digits.substring(1);
   }
-  return p;
+  return digits;
 };
 
 interface StatLine {
@@ -55,6 +56,21 @@ interface OverallStatSummary {
   sliderAvg: number;
   hasStar: boolean;
   hasSlider: boolean;
+}
+
+export interface FonnteSendResult {
+  ok: boolean;
+  reason?: string;
+}
+
+export interface FonnteDeviceStatus {
+  ok: boolean;
+  device?: string;
+  name?: string;
+  deviceStatus?: string;
+  quota?: string;
+  expired?: string;
+  reason?: string;
 }
 
 const calculateStatsFromAggregated = (
@@ -150,24 +166,59 @@ const extractShortCommentSnippets = (responses: Response[], questions: Question[
   return validComments.sort((a, b) => a.length - b.length).slice(0, 2);
 };
 
+const resolveMatchedTarget = (
+  configuredTargets: Array<number | string>,
+  currentCount: number,
+  previousCount?: number,
+  reportedTargets?: Record<string, boolean>,
+  keyPrefix = ''
+): number | null => {
+  const numericTargets = configuredTargets
+    .map((t) => Number(t))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+
+  for (const targetVal of numericTargets) {
+    const reportKey = `${keyPrefix}${targetVal}`;
+    if (reportedTargets?.[reportKey]) continue;
+
+    if (targetVal === currentCount) {
+      return targetVal;
+    }
+    if (previousCount !== undefined && previousCount < targetVal && currentCount >= targetVal) {
+      return targetVal;
+    }
+  }
+  return null;
+};
+
+export interface AutoReportOptions {
+  trainingSnapshot?: Training;
+  previousCount?: number;
+}
+
 export const checkAndSendAutoReport = async (
   trainingId: string,
   targetId: string,
   _targetName: string,
-  type: 'facilitator' | 'process' = 'facilitator'
-): Promise<void> => {
-  const training = await getTrainingById(trainingId, { forceRefresh: true });
-  if (!training) return;
+  type: 'facilitator' | 'process' = 'facilitator',
+  options?: AutoReportOptions
+): Promise<FonnteSendResult> => {
+  const freshTraining = await getTrainingById(trainingId, { forceRefresh: true });
+  const training = freshTraining || options?.trainingSnapshot;
+  if (!training) return { ok: false, reason: 'Data pelatihan tidak ditemukan' };
 
   const hasValidStats = Boolean(training.stats && training.stats.version === STATS_VERSION);
 
   // --- LOGIC FOR FACILITATOR REPORT ---
   if (type === 'facilitator') {
-    if (!training.targets || training.targets.length === 0) return;
+    if (!training.targets || training.targets.length === 0) {
+      return { ok: false, reason: 'Target auto-WA belum diatur' };
+    }
 
     const facilitator = training.facilitators.find((f) => f.id === targetId);
     if (!facilitator || !facilitator.whatsapp) {
-      return;
+      return { ok: false, reason: 'Nomor WhatsApp fasilitator belum diisi' };
     }
 
     let count = 0;
@@ -179,10 +230,17 @@ export const checkAndSendAutoReport = async (
       const sKey = toSessionStatsKey(facilitator.name, facilitator.subject);
       const sessionStats = training.stats.facilitatorSessions[sKey];
       count = sessionStats?.responseCount || 0;
-      if (!training.targets.includes(count)) return;
 
-      const reportKey = `${targetId}_${count}`;
-      if (training.reportedTargets?.[reportKey]) return;
+      const matchedTarget = resolveMatchedTarget(
+        training.targets,
+        count,
+        options?.previousCount,
+        training.reportedTargets,
+        `${targetId}_`
+      );
+      if (matchedTarget === null) {
+        return { ok: false, reason: 'Belum mencapai target laporan' };
+      }
 
       if (sessionStats) {
         stats = calculateStatsFromAggregated(
@@ -198,6 +256,56 @@ export const checkAndSendAutoReport = async (
         facilitator.name,
         facilitator.subject
       );
+
+      const reportKey = `${targetId}_${matchedTarget}`;
+      const settings = await getSettings();
+
+      let message = `*${settings.waHeader}*\n`;
+      message += `--------------------------\n`;
+      message += `Yth. ${facilitator.name}\n`;
+      message += `Pelatihan: ${training.title}\n`;
+      message += `Materi: ${facilitator.subject}\n`;
+      message += `Hari/Tgl: ${formatDateID(facilitator.sessionDate)}\n`;
+      message += `Jumlah Responden: ${count} orang\n\n`;
+
+      message += `*Ringkasan Nilai:*\n`;
+      stats.forEach((s) => {
+        if (s.value !== 'Isian Teks') {
+          message += `- ${s.label}: *${s.value}*\n`;
+        }
+      });
+
+      const shortSnippets = extractShortCommentSnippets(
+        commentResponses,
+        training.facilitatorQuestions
+      );
+      if (shortSnippets.length > 0) {
+        const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
+        message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
+      }
+
+      message += `\n*Rata-rata Keseluruhan:*\n`;
+      if (overall.hasStar) {
+        const label = getScoreLabel(overall.starAvg, 'star');
+        message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
+      }
+      if (overall.hasSlider) {
+        const label = getScoreLabel(overall.sliderAvg, 'slider');
+        message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
+      }
+
+      const baseUrl = window.location.href.split('#')[0];
+      const commentLink = `${baseUrl}#/comments/${trainingId}/${targetId}`;
+
+      message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
+      message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk sesi ini melalui tautan berikut :\n${commentLink}`;
+      message += `\n\n${settings.waFooter}`;
+
+      const sendRes = await sendViaFonnte(settings, facilitator.whatsapp, message);
+      if (sendRes.ok) {
+        await markTargetReported(training.id, reportKey, false);
+      }
+      return sendRes;
     } else {
       const allResponses = await getResponses(trainingId);
       const facResponses = allResponses.filter(
@@ -207,63 +315,71 @@ export const checkAndSendAutoReport = async (
           r.targetSubject === facilitator.subject
       );
       count = facResponses.length;
-      if (!training.targets.includes(count)) return;
 
-      const reportKey = `${targetId}_${count}`;
-      if (training.reportedTargets?.[reportKey]) return;
+      const matchedTarget = resolveMatchedTarget(
+        training.targets,
+        count,
+        options?.previousCount,
+        training.reportedTargets,
+        `${targetId}_`
+      );
+      if (matchedTarget === null) {
+        return { ok: false, reason: 'Belum mencapai target laporan' };
+      }
 
+      const reportKey = `${targetId}_${matchedTarget}`;
       stats = calculateStats(facResponses, training.facilitatorQuestions);
       overall = calculateOverallStats(facResponses, training.facilitatorQuestions);
       commentResponses = facResponses;
-    }
 
-    const reportKey = `${targetId}_${count}`;
-    const settings = await getSettings();
+      const settings = await getSettings();
 
-    let message = `*${settings.waHeader}*\n`;
-    message += `--------------------------\n`;
-    message += `Yth. ${facilitator.name}\n`;
-    message += `Pelatihan: ${training.title}\n`;
-    message += `Materi: ${facilitator.subject}\n`;
-    message += `Hari/Tgl: ${formatDateID(facilitator.sessionDate)}\n`;
-    message += `Jumlah Responden: ${count} orang\n\n`;
+      let message = `*${settings.waHeader}*\n`;
+      message += `--------------------------\n`;
+      message += `Yth. ${facilitator.name}\n`;
+      message += `Pelatihan: ${training.title}\n`;
+      message += `Materi: ${facilitator.subject}\n`;
+      message += `Hari/Tgl: ${formatDateID(facilitator.sessionDate)}\n`;
+      message += `Jumlah Responden: ${count} orang\n\n`;
 
-    message += `*Ringkasan Nilai:*\n`;
-    stats.forEach((s) => {
-      if (s.value !== 'Isian Teks') {
-        message += `- ${s.label}: *${s.value}*\n`;
+      message += `*Ringkasan Nilai:*\n`;
+      stats.forEach((s) => {
+        if (s.value !== 'Isian Teks') {
+          message += `- ${s.label}: *${s.value}*\n`;
+        }
+      });
+
+      const shortSnippets = extractShortCommentSnippets(
+        commentResponses,
+        training.facilitatorQuestions
+      );
+      if (shortSnippets.length > 0) {
+        const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
+        message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
       }
-    });
 
-    const shortSnippets = extractShortCommentSnippets(
-      commentResponses,
-      training.facilitatorQuestions
-    );
-    if (shortSnippets.length > 0) {
-      const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
-      message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
-    }
+      message += `\n*Rata-rata Keseluruhan:*\n`;
+      if (overall.hasStar) {
+        const label = getScoreLabel(overall.starAvg, 'star');
+        message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
+      }
+      if (overall.hasSlider) {
+        const label = getScoreLabel(overall.sliderAvg, 'slider');
+        message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
+      }
 
-    message += `\n*Rata-rata Keseluruhan:*\n`;
-    if (overall.hasStar) {
-      const label = getScoreLabel(overall.starAvg, 'star');
-      message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
-    }
-    if (overall.hasSlider) {
-      const label = getScoreLabel(overall.sliderAvg, 'slider');
-      message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
-    }
+      const baseUrl = window.location.href.split('#')[0];
+      const commentLink = `${baseUrl}#/comments/${trainingId}/${targetId}`;
 
-    const baseUrl = window.location.href.split('#')[0];
-    const commentLink = `${baseUrl}#/comments/${trainingId}/${targetId}`;
+      message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
+      message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk sesi ini melalui tautan berikut :\n${commentLink}`;
+      message += `\n\n${settings.waFooter}`;
 
-    message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
-    message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk sesi ini melalui tautan berikut :\n${commentLink}`;
-    message += `\n\n${settings.waFooter}`;
-
-    const success = await sendViaFonnte(settings, facilitator.whatsapp, message);
-    if (success) {
-      await markTargetReported(training.id, reportKey, false);
+      const sendRes = await sendViaFonnte(settings, facilitator.whatsapp, message);
+      if (sendRes.ok) {
+        await markTargetReported(training.id, reportKey, false);
+      }
+      return sendRes;
     }
   }
   // --- LOGIC FOR PROCESS REPORT ---
@@ -272,7 +388,7 @@ export const checkAndSendAutoReport = async (
       training.processTargets || (training.processTarget ? [training.processTarget] : []);
 
     if (pTargets.length === 0 || !training.processOrganizer || !training.processOrganizer.whatsapp) {
-      return;
+      return { ok: false, reason: 'Target atau WhatsApp penyelenggara belum diatur' };
     }
 
     let count = 0;
@@ -282,11 +398,18 @@ export const checkAndSendAutoReport = async (
 
     if (hasValidStats && training.stats) {
       count = training.stats.process.responseCount || 0;
-      if (!pTargets.includes(count)) return;
+      const matchedTarget = resolveMatchedTarget(
+        pTargets,
+        count,
+        options?.previousCount,
+        training.reportedTargets,
+        'PROCESS_GENERAL_'
+      );
+      if (matchedTarget === null) {
+        return { ok: false, reason: 'Belum mencapai target laporan' };
+      }
 
-      const reportKey = `PROCESS_GENERAL_${count}`;
-      if (training.reportedTargets?.[reportKey]) return;
-
+      const reportKey = `PROCESS_GENERAL_${matchedTarget}`;
       stats = calculateStatsFromAggregated(
         training.stats.process.questionSums,
         training.stats.process.questionCounts,
@@ -294,88 +417,226 @@ export const checkAndSendAutoReport = async (
       );
       overall = calculateOverallFromAggregated(training.stats.process, training.processQuestions);
       commentResponses = await getLatestCommentsForAutoReport(trainingId, 'process');
+
+      const settings = await getSettings();
+
+      let message = `*${settings.waHeader} - PENYELENGGARAAN*\n`;
+      message += `--------------------------\n`;
+      message += `Yth. ${training.processOrganizer.name}\n`;
+      message += `Pelatihan: ${training.title}\n`;
+      message += `Periode: ${formatDateID(training.startDate)} s.d ${formatDateID(training.endDate)}\n`;
+      message += `Jumlah Responden: ${count} orang\n\n`;
+
+      message += `*Ringkasan Evaluasi Penyelenggaraan:*\n`;
+      stats.forEach((s) => {
+        if (s.value !== 'Isian Teks') {
+          message += `- ${s.label}: *${s.value}*\n`;
+        }
+      });
+
+      const shortSnippets = extractShortCommentSnippets(commentResponses, training.processQuestions);
+      if (shortSnippets.length > 0) {
+        const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
+        message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
+      }
+
+      message += `\n*Rata-rata Keseluruhan:*\n`;
+      if (overall.hasStar) {
+        const label = getScoreLabel(overall.starAvg, 'star');
+        message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
+      }
+      if (overall.hasSlider) {
+        const label = getScoreLabel(overall.sliderAvg, 'slider');
+        message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
+      }
+
+      const baseUrl = window.location.href.split('#')[0];
+      const commentLink = `${baseUrl}#/comments/${trainingId}/process`;
+
+      message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
+      message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk evaluasi ini melalui tautan berikut :\n${commentLink}`;
+      message += `\n\n${settings.waFooter}`;
+
+      const sendRes = await sendViaFonnte(settings, training.processOrganizer.whatsapp, message);
+      if (sendRes.ok) {
+        await markTargetReported(training.id, reportKey, true);
+      }
+      return sendRes;
     } else {
       const allResponses = await getResponses(trainingId);
       const procResponses = allResponses.filter((r) => r.type === 'process');
       count = procResponses.length;
-      if (!pTargets.includes(count)) return;
 
-      const reportKey = `PROCESS_GENERAL_${count}`;
-      if (training.reportedTargets?.[reportKey]) return;
+      const matchedTarget = resolveMatchedTarget(
+        pTargets,
+        count,
+        options?.previousCount,
+        training.reportedTargets,
+        'PROCESS_GENERAL_'
+      );
+      if (matchedTarget === null) {
+        return { ok: false, reason: 'Belum mencapai target laporan' };
+      }
 
+      const reportKey = `PROCESS_GENERAL_${matchedTarget}`;
       stats = calculateStats(procResponses, training.processQuestions);
       overall = calculateOverallStats(procResponses, training.processQuestions);
       commentResponses = procResponses;
-    }
 
-    const reportKey = `PROCESS_GENERAL_${count}`;
-    const settings = await getSettings();
+      const settings = await getSettings();
 
-    let message = `*${settings.waHeader} - PENYELENGGARAAN*\n`;
-    message += `--------------------------\n`;
-    message += `Yth. ${training.processOrganizer.name}\n`;
-    message += `Pelatihan: ${training.title}\n`;
-    message += `Periode: ${formatDateID(training.startDate)} s.d ${formatDateID(training.endDate)}\n`;
-    message += `Jumlah Responden: ${count} orang\n\n`;
+      let message = `*${settings.waHeader} - PENYELENGGARAAN*\n`;
+      message += `--------------------------\n`;
+      message += `Yth. ${training.processOrganizer.name}\n`;
+      message += `Pelatihan: ${training.title}\n`;
+      message += `Periode: ${formatDateID(training.startDate)} s.d ${formatDateID(training.endDate)}\n`;
+      message += `Jumlah Responden: ${count} orang\n\n`;
 
-    message += `*Ringkasan Evaluasi Penyelenggaraan:*\n`;
-    stats.forEach((s) => {
-      if (s.value !== 'Isian Teks') {
-        message += `- ${s.label}: *${s.value}*\n`;
+      message += `*Ringkasan Evaluasi Penyelenggaraan:*\n`;
+      stats.forEach((s) => {
+        if (s.value !== 'Isian Teks') {
+          message += `- ${s.label}: *${s.value}*\n`;
+        }
+      });
+
+      const shortSnippets = extractShortCommentSnippets(commentResponses, training.processQuestions);
+      if (shortSnippets.length > 0) {
+        const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
+        message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
       }
+
+      message += `\n*Rata-rata Keseluruhan:*\n`;
+      if (overall.hasStar) {
+        const label = getScoreLabel(overall.starAvg, 'star');
+        message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
+      }
+      if (overall.hasSlider) {
+        const label = getScoreLabel(overall.sliderAvg, 'slider');
+        message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
+      }
+
+      const baseUrl = window.location.href.split('#')[0];
+      const commentLink = `${baseUrl}#/comments/${trainingId}/process`;
+
+      message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
+      message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk evaluasi ini melalui tautan berikut :\n${commentLink}`;
+      message += `\n\n${settings.waFooter}`;
+
+      const sendRes = await sendViaFonnte(settings, training.processOrganizer.whatsapp, message);
+      if (sendRes.ok) {
+        await markTargetReported(training.id, reportKey, true);
+      }
+      return sendRes;
+    }
+  }
+
+  return { ok: false, reason: 'Tipe laporan tidak dikenal' };
+};
+
+export const checkFonnteDeviceStatus = async (
+  waApiKey: string,
+  waBaseUrl = 'https://api.fonnte.com/send'
+): Promise<FonnteDeviceStatus> => {
+  const token = (waApiKey || '').trim();
+  if (!token) {
+    return { ok: false, reason: 'API Key Fonnte belum diisi.' };
+  }
+
+  try {
+    const baseOrigin = new URL(waBaseUrl.trim() || 'https://api.fonnte.com/send').origin;
+    const response = await fetch(`${baseOrigin}/device`, {
+      method: 'POST',
+      headers: { Authorization: token },
     });
 
-    const shortSnippets = extractShortCommentSnippets(commentResponses, training.processQuestions);
-    if (shortSnippets.length > 0) {
-      const joinedSnippets = shortSnippets.map((s) => `"${s}"`).join(', ');
-      message += `\n*Cuplikan Pesan Peserta :*\n${joinedSnippets}\n`;
+    const data = (await response.json()) as {
+      status?: boolean;
+      device?: string;
+      name?: string;
+      device_status?: string;
+      quota?: string;
+      expired?: string;
+      reason?: string;
+    };
+
+    if (!data.status) {
+      return {
+        ok: false,
+        reason: data.reason || 'Token Fonnte tidak valid atau gagal memeriksa perangkat.',
+      };
     }
 
-    message += `\n*Rata-rata Keseluruhan:*\n`;
-    if (overall.hasStar) {
-      const label = getScoreLabel(overall.starAvg, 'star');
-      message += `⭐ Bintang: *${overall.starAvg}/5.0 (${label})*\n`;
-    }
-    if (overall.hasSlider) {
-      const label = getScoreLabel(overall.sliderAvg, 'slider');
-      message += `📊 Skala: *${overall.sliderAvg} (${label})*\n`;
-    }
-
-    const baseUrl = window.location.href.split('#')[0];
-    const commentLink = `${baseUrl}#/comments/${trainingId}/process`;
-
-    message += `\n\n📊 *Hasil Rekap & Pesan Responden:*\n`;
-    message += `Lihat rekapitulasi nilai dan baca seluruh pesan secara real time dari responden untuk evaluasi ini melalui tautan berikut :\n${commentLink}`;
-    message += `\n\n${settings.waFooter}`;
-
-    const success = await sendViaFonnte(settings, training.processOrganizer.whatsapp, message);
-    if (success) {
-      await markTargetReported(training.id, reportKey, true);
-    }
+    return {
+      ok: true,
+      device: data.device,
+      name: data.name,
+      deviceStatus: data.device_status,
+      quota: data.quota,
+      expired: data.expired,
+    };
+  } catch (error) {
+    console.error('Fonnte device check error:', error);
+    return {
+      ok: false,
+      reason: 'Gagal terhubung ke server Fonnte.',
+    };
   }
 };
 
-const sendViaFonnte = async (
+export const testSendWhatsApp = async (
+  settings: AppSettings,
+  targetPhone: string
+): Promise<FonnteSendResult> => {
+  const testMessage =
+    `*${settings.waHeader || 'SIMEP - Uji Koneksi WhatsApp'}*\n` +
+    `--------------------------\n` +
+    `Pesan ini adalah uji coba pengiriman otomatis dari SIMEP.\n` +
+    `Waktu: ${new Date().toLocaleString('id-ID')}`;
+  return sendViaFonnte(settings, targetPhone, testMessage);
+};
+
+export const sendViaFonnte = async (
   settings: AppSettings,
   target: string,
   message: string
-): Promise<boolean> => {
+): Promise<FonnteSendResult> => {
+  const baseUrl = (settings.waBaseUrl || '').trim();
+  const apiKey = (settings.waApiKey || '').trim();
+  const formattedTarget = formatToWAGateway(target);
+
+  if (!baseUrl || !apiKey) {
+    const reason = 'Konfigurasi URL Gateway atau API Key WhatsApp kosong.';
+    console.warn('AutoReport:', reason);
+    return { ok: false, reason };
+  }
+
+  if (!formattedTarget) {
+    const reason = 'Nomor WhatsApp tujuan tidak valid.';
+    console.warn('AutoReport:', reason);
+    return { ok: false, reason };
+  }
+
   try {
     const formData = new FormData();
-    formData.append('target', formatToWAGateway(target));
+    formData.append('target', formattedTarget);
     formData.append('message', message);
     formData.append('countryCode', '62');
 
-    const response = await fetch(settings.waBaseUrl, {
+    const response = await fetch(baseUrl, {
       method: 'POST',
-      headers: { Authorization: settings.waApiKey },
+      headers: { Authorization: apiKey },
       body: formData,
     });
 
-    const result = (await response.json()) as { status?: boolean };
-    return !!result.status;
+    const result = (await response.json()) as { status?: boolean; reason?: string };
+    if (!result.status) {
+      const reason = result.reason || 'Gateway WhatsApp menolak pengiriman.';
+      console.warn('AutoReport: Fonnte rejected message:', reason);
+      return { ok: false, reason };
+    }
+    return { ok: true };
   } catch (error) {
     console.error('AutoReport: Network Error', error);
-    return false;
+    return { ok: false, reason: 'Koneksi jaringan ke gateway WhatsApp gagal.' };
   }
 };
